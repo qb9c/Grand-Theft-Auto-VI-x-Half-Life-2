@@ -33,15 +33,14 @@
 
 | Key | Action |
 |---|---|
-| `F7` | First-person (VODKA) |
+| `F7` | First-person |
 | `F3` | Toggle HL2 mode |
-| `F2` | Movement mode (`HL2 Orange Box` / `HL2 Classic` / `HL1 WON`) |
-| `N` | Noclip (`WASD`, `Space`/`Ctrl`, `Shift`) |
+| `F2` | Movement mode |
+| `N` | Noclip |
 | `G` | Super Gravity Gun |
 | `E` | Pick up / drop grenade |
-| `Space` (hold) | Auto-bhop, air-strafe, water skimming |
-| `A` / `D` on slopes | Source ramp surfing |
-| `1`-`6` / Wheel | Weapon menu (`LMB` confirm, `RMB` cancel) |
+| `Space` | Bhop / air-strafe |
+| `1`-`6` / Wheel | Weapons |
 | `LMB` / `RMB` / `R` | Primary / Secondary / Reload |
 
 ## Requirements
