@@ -1,0 +1,29 @@
+# Build outputs & binaries (distributed via GitHub Releases)
+build/
+bin/
+*.exe
+*.dll
+*.asi
+*.lib
+*.exp
+*.obj
+*.pdb
+*.7z
+*.zip
+
+# Local user configuration & logs
+config.json
+*.log
+*.tmp
+
+# Game assets & SDKs (NEVER commit Rockstar Games or Valve files!)
+*.vpk
+*.rpf
+*.bsp
+*.vtf
+*.mdl
+*.wav
+*.mp3
+deps/
+backups/
+release/

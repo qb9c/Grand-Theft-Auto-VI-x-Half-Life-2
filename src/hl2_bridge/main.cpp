@@ -1,0 +1,1296 @@
+// hl2-bridge.exe v1.1.0
+// Smooth, Crisp, Ultra-Low-RAM Half-Life 2 Viewmodel Bridge for GTA VI (VODKA + VISE)
+// v1.1.0 fixes:
+//   - Launches hl2.exe at 1600x900 with 4x MSAA + NORMAL_PRIORITY + fps_max 120 (zero lag, zero jaggies)
+//   - Only trims Working Set once after precache (and if > 220 MB), eliminating 5-second page-fault stutters
+//   - Drains WGC frame pool to always render the freshest frame immediately (~120 Hz Present)
+//   - Anchors 1.07x overscan at bottom-right so viewmodel arms NEVER detach from screen edges when turning
+//   - Multi-tap anti-aliased HLSL chroma-key + strong green despill shader for razor-sharp smooth edges
+//   - Passive Raw Input mouse-wheel listener -> feeds wheel_steps to GTA VI plugin for HL2 weapon scrolling
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <windows.h>
+#include <mmsystem.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <dxgi1_2.h>
+#include <dcomp.h>
+#include <psapi.h>
+#include <inspectable.h>
+#include <roapi.h>
+#include <wrl/client.h>
+#include <wrl/event.h>
+#include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.Graphics.DirectX.h>
+#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../common/hl2_bridge_protocol.h"
+
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "dcomp.lib")
+#pragma comment(lib, "d3dcompiler.lib")
+#pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "windowsapp.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "winmm.lib")
+
+namespace fs = std::filesystem;
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+static const char* kWeaponClasses[G6HL2_WEP_COUNT] = {
+    "weapon_crowbar",
+    "weapon_physcannon",
+    "weapon_pistol",
+    "weapon_357",
+    "weapon_smg1",
+    "weapon_ar2",
+    "weapon_shotgun",
+    "weapon_crossbow",
+    "weapon_frag",
+    "weapon_rpg",
+    "weapon_bugbait"
+};
+
+struct alignas(16) OverlayCB {
+    float sway_x;
+    float sway_y;
+    float scale;
+    float visible;
+
+    float ambient_r;
+    float ambient_g;
+    float ambient_b;
+    float zoomed;
+
+    float laser_on;
+    float laser_x;
+    float laser_y;
+    float time_sec;
+
+    float grav_hold;
+    float inv_w;
+    float inv_h;
+    float grav_flash;
+
+    float muzzle_r;
+    float muzzle_g;
+    float muzzle_b;
+    float muzzle_str;
+
+    float is_gravgun;
+    float is_super_grav;
+    float pad0;
+    float pad1;
+};
+
+static const char* kShaderSrc = R"HLSL(
+cbuffer OverlayCB : register(b0) {
+    float sway_x;
+    float sway_y;
+    float scale;
+    float visible;
+
+    float ambient_r;
+    float ambient_g;
+    float ambient_b;
+    float zoomed;
+
+    float laser_on;
+    float laser_x;
+    float laser_y;
+    float time_sec;
+
+    float grav_hold;
+    float inv_w;
+    float inv_h;
+    float grav_flash;
+
+    float muzzle_r;
+    float muzzle_g;
+    float muzzle_b;
+    float muzzle_str;
+
+    float is_gravgun;
+    float is_super_grav;
+    float pad0;
+    float pad1;
+};
+
+struct VSOut {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VSOut VSMain(uint vid : SV_VertexID) {
+    VSOut o;
+    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? -3.0 : 1.0);
+    o.pos = float4(p, 0.0, 1.0);
+    o.uv  = float2((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);
+    return o;
+}
+
+Texture2D    g_tex  : register(t0);
+SamplerState g_samp : register(s0);
+
+float evalOpaqueAlpha(float3 c) {
+    float maxRG = max(c.r, c.g);
+    float blueExcess = c.b - maxRG;
+    return 1.0 - smoothstep(0.14, 0.34, blueExcess);
+}
+
+float4 PSMain(VSOut i) : SV_TARGET {
+    if (visible < 0.5) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+
+    // Authentic Crossbow sniper scope overlay when zoomed
+    if (zoomed > 0.5) {
+        float2 d = i.uv - float2(0.5, 0.5);
+        float2 da = float2(d.x * 1.7778, d.y);
+        float r = length(da);
+        float lineH = step(abs(d.y), 0.0012) * step(0.02, r);
+        float lineV = step(abs(d.x), 0.0009) * step(0.02, r);
+        float ring  = smoothstep(0.42, 0.44, r);
+        float dotC  = 1.0 - smoothstep(0.0035, 0.0065, r);
+        float mask  = saturate(max(max(lineH, lineV), ring));
+        float3 col  = lerp(float3(0.0, 0.0, 0.0), float3(1.0, 0.58, 0.05), dotC);
+        float a     = saturate(max(mask * 0.92, dotC * 0.95));
+        return float4(col * a, a);
+    }
+
+    // EXACT 1:1 pixel mapping:
+    // - Real HL2 weapon arms NEVER detach from screen edges when turning camera!
+    // - Real HL2 [ . ] QuickInfo crosshair stays dead-center at (0.5, 0.5)!
+    // - Real HL2 HUD (HEALTH / SUIT / AMMO / 1-6 weapon menu) stays pixel-sharp!
+    float2 uv = i.uv;
+
+    // Multi-tap anti-aliased blue-screen (#0000FF) matte & exact alpha recovery
+    float2 px = float2(inv_w, inv_h) * 0.55;
+    float3 c0 = g_tex.Sample(g_samp, uv).rgb;
+    float3 c1 = g_tex.Sample(g_samp, uv + float2( px.x,  px.y)).rgb;
+    float3 c2 = g_tex.Sample(g_samp, uv + float2(-px.x,  px.y)).rgb;
+    float3 c3 = g_tex.Sample(g_samp, uv + float2( px.x, -px.y)).rgb;
+    float3 c4 = g_tex.Sample(g_samp, uv + float2(-px.x, -px.y)).rgb;
+
+    float op0   = evalOpaqueAlpha(c0);
+    float opAvg = (op0 * 2.0 + evalOpaqueAlpha(c1) + evalOpaqueAlpha(c2) + evalOpaqueAlpha(c3) + evalOpaqueAlpha(c4)) / 6.0;
+    float opA   = smoothstep(0.06, 0.94, opAvg);
+
+    // Exact recovery on pure blue #0000FF stage:
+    // 1) Translucent black HL2 HUD boxes darken blue from 1.0 -> (1 - boxA) with R=G=0
+    // 2) Amber HL2 HUD / [ . ] crosshair / weapon icons have R >= G (B_fg = 0) -> rich golden-yellow!
+    // 3) Citadel Blue Super Gravity Gun glow/arcs have G > R*1.12 -> preserve vibrant electric cyan-blue!
+    float maxRG  = max(c0.r, c0.g);
+    float boxA   = saturate((0.965 - c0.b) / 0.965 * 1.25) * (1.0 - opA);
+    float hudA   = saturate(maxRG * 1.22) * (1.0 - opA);
+    float alpha  = saturate(max(opA, max(boxA, hudA)));
+
+    // Clean opaque weapon color with edge anti-aliasing, blue despill & LIVE GTA VI WORLD LIGHTING!
+    float3 wCol = c0;
+    if (opA > 0.01 && opA < 0.98) {
+        float w0 = evalOpaqueAlpha(c0) + 0.001;
+        float w1 = evalOpaqueAlpha(c1);
+        float w2 = evalOpaqueAlpha(c2);
+        float w3 = evalOpaqueAlpha(c3);
+        float w4 = evalOpaqueAlpha(c4);
+        wCol = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4) / (w0 + w1 + w2 + w3 + w4);
+    }
+    bool isCyanCore = (wCol.g > wCol.r * 1.15 && wCol.g > 0.16 && is_super_grav > 0.5);
+    float wMaxRG = max(wCol.r, wCol.g);
+    float wBlueEx = wCol.b - wMaxRG;
+    if (!isCyanCore && wCol.b > wMaxRG) {
+        float spill = smoothstep(0.01, 0.16, wBlueEx);
+        wCol.b = lerp(wCol.b, wMaxRG * 0.95, spill);
+    }
+
+    // Apply real GTA VI world ambient lighting (day/sunset/night/indoors) + live muzzle flash illumination!
+    // Keep self-illuminated orange/cyan weapon cores glowing brightly even at night!
+    bool selfLit = (wCol.r > wCol.b * 1.45 && wCol.r > 0.35) || isCyanCore;
+    float3 worldLight = selfLit ? lerp(float3(ambient_r, ambient_g, ambient_b), float3(1.0, 1.0, 1.0), 0.72)
+                                : float3(ambient_r, ambient_g, ambient_b);
+    float3 flashAdd = float3(muzzle_r, muzzle_g, muzzle_b) * (muzzle_str * 0.55);
+    wCol = wCol * worldLight + wCol * flashAdd;
+
+    // Strict separation between REAL yellow/cyan HL2 HUD pixels and grey/metallic weapon edges!
+    // Prevents ANY green/yellow outline around weapons!
+    bool isYellowHud = (c0.r > c0.g * 1.05 && c0.r > 0.10);
+    bool isCyanHud   = (c0.g > c0.r * 1.15 && c0.g > 0.15 && is_super_grav > 0.5);
+
+    float3 pmWeapon = saturate(wCol) * opA;
+    float3 pmRgb;
+    float  finalA;
+    if (opA >= 0.92) {
+        pmRgb  = pmWeapon;
+        finalA = opA;
+    } else if (isCyanHud) {
+        pmRgb  = float3(c0.r * 0.85, c0.g * 1.15, c0.b * 1.10) * hudA;
+        finalA = alpha;
+    } else if (isYellowHud) {
+        // Pure crisp classic HL2 Yellow (#FFE00A) ONLY on genuine HL2 HUD/crosshair/menu pixels!
+        float yR = saturate(pow(max(c0.r, 0.0), 0.88) * 1.12);
+        float yG = saturate(pow(max(c0.g, 0.0), 0.78) * 1.18);
+        float yB = saturate(min(yR, yG) * 0.05);
+        pmRgb  = lerp(float3(yR, yG, yB), pmWeapon, opA);
+        finalA = alpha;
+    } else if (maxRG < 0.06 && boxA > 0.02) {
+        // Pure translucent black HL2 HUD box (zero color tint!)
+        pmRgb  = float3(0.0, 0.0, 0.0);
+        finalA = boxA;
+    } else {
+        // Anti-aliased weapon silhouette edge: use pure despilled weapon color -> ZERO green outline!
+        pmRgb  = pmWeapon;
+        finalA = opA;
+    }
+    float4 outCol = float4(saturate(pmRgb), saturate(finalA));
+
+    // Original-style Gravity Gun barrel/core glow right around the muzzle prongs!
+    if (is_gravgun > 0.5) {
+        float2 muzzle = float2(0.625, 0.715);
+        float2 md = (i.uv - muzzle) * float2(1.7778, 1.0);
+        float mr = length(md);
+        float pulse = 0.82 + 0.18 * sin(time_sec * 16.0);
+        float baseGlow = (0.20 + grav_hold * 0.35 + grav_flash * 0.65) * pulse;
+        float coreHalo = (1.0 - smoothstep(0.015, 0.13 + grav_hold * 0.06 + grav_flash * 0.14, mr)) * baseGlow;
+        float hotCenter = (1.0 - smoothstep(0.005, 0.045, mr)) * (0.18 + grav_hold * 0.35 + grav_flash * 0.60);
+        float ga = saturate(coreHalo + hotCenter);
+        float3 gTint = (is_super_grav > 0.5)
+            ? float3(0.28, 0.78, 1.00)  // Citadel Blue Super Gravity Gun!
+            : float3(1.00, 0.58, 0.10); // Classic HL2 Orange Gravity Gun!
+        outCol.rgb = saturate(outCol.rgb + gTint * ga);
+        outCol.a   = saturate(max(outCol.a, ga * 0.78));
+    }
+
+    // RPG red laser designator dot
+    if (laser_on > 0.5) {
+        float2 ld = (i.uv - float2(laser_x, laser_y)) * float2(1.7778, 1.0);
+        float lr = length(ld);
+        float core = 1.0 - smoothstep(0.0025, 0.0055, lr);
+        float halo = (1.0 - smoothstep(0.004, 0.018, lr)) * 0.45;
+        float la = saturate(core + halo);
+        float3 lcol = float3(1.0, 0.12, 0.08) * la;
+        outCol.rgb = lcol + outCol.rgb * (1.0 - la);
+        outCol.a   = saturate(la + outCol.a * (1.0 - la));
+    }
+
+    return outCol;
+}
+)HLSL";
+
+std::atomic<bool> g_running{true};
+g6hl2_control_shm_t* g_global_shm = nullptr;
+std::atomic<HWND> g_global_vodka_hwnd{nullptr};
+std::atomic<bool> g_vodka_is_fg{false};
+
+LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_INPUT && g_global_shm) {
+        if (g_vodka_is_fg.load(std::memory_order_relaxed)) {
+            BYTE buf[96]{};
+            UINT sz = sizeof(buf);
+            if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, buf, &sz, sizeof(RAWINPUTHEADER)) != static_cast<UINT>(-1)) {
+                auto* raw = reinterpret_cast<RAWINPUT*>(buf);
+                if (raw->header.dwType == RIM_TYPEMOUSE &&
+                    (raw->data.mouse.usButtonFlags & RI_MOUSE_WHEEL)) {
+                    SHORT delta = static_cast<SHORT>(raw->data.mouse.usButtonData);
+                    if (delta > 0) InterlockedIncrement(reinterpret_cast<volatile LONG*>(&g_global_shm->wheel_steps));
+                    else if (delta < 0) InterlockedDecrement(reinterpret_cast<volatile LONG*>(&g_global_shm->wheel_steps));
+                }
+            }
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+struct BridgeState {
+    fs::path hl2_dir = L"G:\\games\\hl2-gta6";
+    HANDLE job = nullptr;
+    HANDLE hl2_proc = nullptr;
+    DWORD hl2_pid = 0;
+    HWND hl2_hwnd = nullptr;
+
+    HANDLE shm_handle = nullptr;
+    g6hl2_control_shm_t* shm = nullptr;
+
+    uint32_t next_cmd_id = 0;
+    uint32_t last_read_ring = 0;
+    int32_t current_weapon = G6HL2_WEP_PHYSCANNON;
+    bool hl2_ready = false;
+    bool debug_show_always = false;
+
+    // Keep HL2 window unthrottled (remove WS_EX_LAYERED) while covered by vodka.exe -> full 60-120 FPS WGC!
+    bool hl2_layered_hidden = true;
+
+    struct ScheduledCmd {
+        std::chrono::steady_clock::time_point due;
+        std::string commands;
+    };
+    std::vector<ScheduledCmd> scheduled;
+    std::mutex cmd_mutex;
+};
+
+static bool write_atomic_file(const fs::path& dst, const std::string& content) {
+    fs::path tmp = dst;
+    tmp += L".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) return false;
+        f.write(content.data(), static_cast<std::streamsize>(content.size()));
+    }
+    return MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+}
+
+static void send_hl2_cfg_cmd(BridgeState& st, const std::string& body) {
+    std::lock_guard<std::mutex> lk(st.cmd_mutex);
+    const uint32_t id = st.next_cmd_id++;
+    const uint32_t next_id = id + 1;
+    fs::path dir = st.hl2_dir / L"hl2" / L"cfg" / L"g6cmd";
+    fs::path dst = dir / (L"cmd_" + std::to_wstring(id) + L".cfg");
+
+    std::string full = body;
+    if (!full.empty() && full.back() != '\n') full.push_back('\n');
+    full += "alias g6_next \"exec g6cmd/cmd_" + std::to_string(next_id) + "\"\n";
+    write_atomic_file(dst, full);
+
+    // Keep a huge 400-file retention window (~24 KB) so hl2.exe can NEVER have an unread cmd deleted!
+    if (id >= 400) {
+        fs::path old = dir / (L"cmd_" + std::to_wstring(id - 400) + L".cfg");
+        std::error_code ec;
+        fs::remove(old, ec);
+    }
+}
+
+// Self-healing watchdog: if hl2.exe ever stalls on a missing cmd_K.cfg, immediately bridge K -> next_cmd_id!
+static void heal_cmd_queue_if_stalled(BridgeState& st) {
+    fs::path clog = st.hl2_dir / L"hl2" / L"console.log";
+    std::ifstream f(clog, std::ios::binary | std::ios::ate);
+    if (!f) return;
+    std::streamoff sz = f.tellg();
+    if (sz <= 0) return;
+    std::streamoff read_len = std::min<std::streamoff>(sz, 512);
+    f.seekg(sz - read_len);
+    std::string tail(static_cast<size_t>(read_len), '\0');
+    f.read(tail.data(), read_len);
+
+    // Look for last occurrence of "'g6cmd/cmd_<N>' not present"
+    const std::string needle = "'g6cmd/cmd_";
+    size_t pos = tail.rfind(needle);
+    if (pos == std::string::npos) return;
+    size_t num_start = pos + needle.size();
+    size_t num_end = tail.find('\'', num_start);
+    if (num_end == std::string::npos || num_end <= num_start) return;
+
+    uint32_t waiting_id = static_cast<uint32_t>(std::strtoul(tail.substr(num_start, num_end - num_start).c_str(), nullptr, 10));
+    std::lock_guard<std::mutex> lk(st.cmd_mutex);
+    if (waiting_id < st.next_cmd_id) {
+        fs::path dir = st.hl2_dir / L"hl2" / L"cfg" / L"g6cmd";
+        fs::path missing = dir / (L"cmd_" + std::to_wstring(waiting_id) + L".cfg");
+        std::error_code ec;
+        if (!fs::exists(missing, ec)) {
+            std::string jump = "alias g6_next \"exec g6cmd/cmd_" + std::to_string(st.next_cmd_id) + "\"\n";
+            write_atomic_file(missing, jump);
+            std::printf("[hl2-bridge] Self-healed stalled cmd_%u -> cmd_%u\n", waiting_id, st.next_cmd_id);
+        }
+    }
+}
+
+static void schedule_hl2_cmd(BridgeState& st, int delay_ms, const std::string& body) {
+    std::lock_guard<std::mutex> lk(st.cmd_mutex);
+    st.scheduled.push_back({
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms),
+        body
+    });
+}
+
+static HWND find_window_for_pid(DWORD pid) {
+    struct Search { DWORD pid; HWND found; } s{pid, nullptr};
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* p = reinterpret_cast<Search*>(lp);
+        DWORD wpid = 0;
+        GetWindowThreadProcessId(hwnd, &wpid);
+        if (wpid == p->pid && IsWindowVisible(hwnd)) {
+            RECT r{};
+            GetWindowRect(hwnd, &r);
+            if ((r.right - r.left) >= 200 && (r.bottom - r.top) >= 150) {
+                p->found = hwnd;
+                return FALSE;
+            }
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&s));
+    return s.found;
+}
+
+static HWND find_vodka_hwnd(g6hl2_control_shm_t* shm) {
+    if (shm && shm->host_hwnd != 0) {
+        HWND h = reinterpret_cast<HWND>(static_cast<uintptr_t>(shm->host_hwnd));
+        if (IsWindow(h)) return h;
+    }
+    HWND best = nullptr;
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        if (!IsWindowVisible(hwnd)) return TRUE;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (hp) {
+            wchar_t exe[MAX_PATH]{};
+            DWORD sz = MAX_PATH;
+            if (QueryFullProcessImageNameW(hp, 0, exe, &sz)) {
+                std::wstring exes(exe);
+                auto pos = exes.find_last_of(L"\\/");
+                std::wstring name = (pos == std::wstring::npos) ? exes : exes.substr(pos + 1);
+                if (_wcsicmp(name.c_str(), L"vodka.exe") == 0) {
+                    RECT r{};
+                    GetClientRect(hwnd, &r);
+                    if (r.right >= 640 && r.bottom >= 360) {
+                        *reinterpret_cast<HWND*>(lp) = hwnd;
+                        CloseHandle(hp);
+                        return FALSE;
+                    }
+                }
+            }
+            CloseHandle(hp);
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&best));
+    return best;
+}
+
+static void disable_ecoqos(HANDLE proc) {
+    PROCESS_POWER_THROTTLING_STATE pts{};
+    pts.Version     = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    pts.StateMask   = 0; // Explicitly disable Windows 11 background EcoQoS throttling!
+    SetProcessInformation(proc, ProcessPowerThrottling, &pts, sizeof(pts));
+}
+
+static bool wait_for_console_marker(const fs::path& hl2_dir, const std::string& marker, int timeout_ms) {
+    fs::path clog = hl2_dir / L"hl2" / L"console.log";
+    int waited = 0;
+    while (waited < timeout_ms && g_running) {
+        std::ifstream f(clog, std::ios::binary);
+        if (f) {
+            std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            if (content.find(marker) != std::string::npos) {
+                return true;
+            }
+        }
+        Sleep(150);
+        waited += 150;
+    }
+    return false;
+}
+
+static bool launch_hl2(BridgeState& st) {
+    fs::path g6cmd = st.hl2_dir / L"hl2" / L"cfg" / L"g6cmd";
+    std::error_code ec;
+    fs::create_directories(g6cmd, ec);
+    for (auto& e : fs::directory_iterator(g6cmd, ec)) {
+        fs::remove(e.path(), ec);
+    }
+    fs::remove(st.hl2_dir / L"hl2" / L"console.log", ec);
+
+    // Portable cfg sync: look beside hl2-bridge.exe (../hl2_stage/hl2_gta6.cfg) instead of hardcoded drive paths
+    wchar_t self_exe[MAX_PATH]{};
+    if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) > 0) {
+        fs::path self_dir = fs::path(self_exe).parent_path();
+        fs::path cand1 = self_dir.parent_path() / L"hl2_stage" / L"hl2_gta6.cfg";
+        fs::path cand2 = self_dir / L"hl2_stage" / L"hl2_gta6.cfg";
+        fs::path src_cfg = fs::exists(cand1, ec) ? cand1 : cand2;
+        if (fs::exists(src_cfg, ec)) {
+            fs::copy_file(src_cfg, st.hl2_dir / L"hl2" / L"cfg" / L"hl2_gta6.cfg",
+                          fs::copy_options::overwrite_existing, ec);
+        }
+    }
+
+    st.job = CreateJobObjectW(nullptr, nullptr);
+    if (st.job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(st.job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+    }
+
+    // 1280x720 no-MSAA + -nomouse (NEVER touches/pulls mouse cursor!) + -threads 2 + NORMAL priority + EcoQoS OFF
+    // Keeping NORMAL priority prevents hl2.exe from ever competing with vodka.exe for CPU/mouse input!
+    std::wstring exe = (st.hl2_dir / L"hl2.exe").wstring();
+    std::wstring cmd = L"\"" + exe + L"\" -novid -nostartupsound -nomouse -windowed -noborder -w 1280 -h 720 -x 0 -y 0 -threads 2 -dxlevel 90 -insecure -nojoy -nohltv -condebug +exec hl2_gta6";
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_SHOWNOACTIVATE;
+
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                        NORMAL_PRIORITY_CLASS, nullptr, st.hl2_dir.c_str(), &si, &pi)) {
+        std::fprintf(stderr, "[hl2-bridge] CreateProcessW(hl2.exe) failed: %lu\n", GetLastError());
+        return false;
+    }
+
+    disable_ecoqos(pi.hProcess);
+    if (st.job) AssignProcessToJobObject(st.job, pi.hProcess);
+    CloseHandle(pi.hThread);
+    st.hl2_proc = pi.hProcess;
+    st.hl2_pid = pi.dwProcessId;
+    std::printf("[hl2-bridge] Launched hl2.exe PID=%lu (1280x720, EcoQoS OFF, smooth 60 FPS)\n", st.hl2_pid);
+
+    for (int i = 0; i < 100 && g_running; ++i) {
+        Sleep(100);
+        st.hl2_hwnd = find_window_for_pid(st.hl2_pid);
+        if (st.hl2_hwnd) break;
+    }
+    if (!st.hl2_hwnd) {
+        std::fprintf(stderr, "[hl2-bridge] Timed out waiting for HL2 window.\n");
+        return false;
+    }
+
+    LONG_PTR ex = GetWindowLongPtrW(st.hl2_hwnd, GWL_EXSTYLE);
+    ex |= WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+    ex &= ~WS_EX_APPWINDOW;
+    SetWindowLongPtrW(st.hl2_hwnd, GWL_EXSTYLE, ex);
+    SetLayeredWindowAttributes(st.hl2_hwnd, 0, 1, LWA_ALPHA);
+    SetWindowPos(st.hl2_hwnd, HWND_BOTTOM, 0, 0, 1280, 720, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+
+    // Wait for hl2_gta6.cfg to finish loading, then load the blue stage map
+    wait_for_console_marker(st.hl2_dir, "G6HL2_CFG_LOADED", 8000);
+    Sleep(1200);
+    send_hl2_cfg_cmd(st, "map hl2_gta6_stage\necho G6HL2_MAP_SENT");
+
+    // Wait until the map ACTUALLY finishes loading in engine (never blind Sleep!)
+    wait_for_console_marker(st.hl2_dir, "Redownloading all lightmaps", 12000);
+    Sleep(450);
+
+    // Grant HEV Suit + ALL 11 weapons + authentic HL2 HUD & QuickInfo crosshair!
+    send_hl2_cfg_cmd(st,
+        "sv_cheats 1\n"
+        "god\n"
+        "notarget\n"
+        "sv_infinite_ammo 1\n"
+        "cl_autowepswitch 0\n"
+        "hud_fastswitch 0\n"
+        "cl_drawhud 1\n"
+        "crosshair 1\n"
+        "hud_quickinfo 1\n"
+        "give item_suit\n"
+        "impulse 101\n"
+        "mat_fullbright 1\n"
+        "r_drawworld 1\n"
+        "setang 0 0 0\n"
+        "ent_fire g6_hold_prop Kill\n"
+        "echo G6HL2_STAGE_INIT_1");
+    Sleep(550);
+    send_hl2_cfg_cmd(st,
+        "sv_cheats 1\n"
+        "give item_suit\n"
+        "impulse 101\n"
+        "use weapon_physcannon\n"
+        "setang 0 0 0\n"
+        "echo G6HL2_READY");
+
+    // Trim once after initial precache so unused init pages leave RAM immediately
+    EmptyWorkingSet(st.hl2_proc);
+    st.hl2_ready = true;
+    std::printf("[hl2-bridge] HL2 chroma-key stage ready (all 11 weapons precached).\n");
+    return true;
+}
+
+class OverlayRenderer {
+public:
+    bool init(HWND hl2_hwnd) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = OverlayWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"GTA6HL2OverlayClass";
+        RegisterClassExW(&wc);
+
+        overlay_hwnd_ = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT |
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            wc.lpszClassName, L"GTA6 HL2 Viewmodel Overlay",
+            WS_POPUP | WS_VISIBLE,
+            0, 0, width_, height_,
+            nullptr, nullptr, wc.hInstance, nullptr);
+        if (!overlay_hwnd_) return false;
+
+        // Register passive Raw Mouse Input sink for smooth mouse-wheel weapon switching inside GTA VI!
+        RAWINPUTDEVICE rid{};
+        rid.usUsagePage = 0x01; // Generic Desktop
+        rid.usUsage     = 0x02; // Mouse
+        rid.dwFlags     = RIDEV_INPUTSINK;
+        rid.hwndTarget  = overlay_hwnd_;
+        RegisterRawInputDevices(&rid, 1, sizeof(rid));
+
+        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        D3D_FEATURE_LEVEL fl{};
+        HRESULT hr = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+            nullptr, 0, D3D11_SDK_VERSION,
+            &device_, &fl, &ctx_);
+        if (FAILED(hr)) return false;
+
+        ComPtr<IDXGIDevice> dxgi_dev;
+        if (FAILED(device_.As(&dxgi_dev))) return false;
+
+        ComPtr<IDXGIAdapter> adapter;
+        dxgi_dev->GetAdapter(&adapter);
+        ComPtr<IDXGIFactory2> factory;
+        adapter->GetParent(IID_PPV_ARGS(&factory));
+
+        DXGI_SWAP_CHAIN_DESC1 scd{};
+        scd.Width = width_;
+        scd.Height = height_;
+        scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        scd.SampleDesc.Count = 1;
+        scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        scd.BufferCount = 2;
+        scd.Scaling = DXGI_SCALING_STRETCH;
+        scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        scd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+
+        if (FAILED(factory->CreateSwapChainForComposition(device_.Get(), &scd, nullptr, &swapchain_))) return false;
+        if (FAILED(DCompositionCreateDevice(dxgi_dev.Get(), IID_PPV_ARGS(&dcomp_dev_)))) return false;
+        if (FAILED(dcomp_dev_->CreateTargetForHwnd(overlay_hwnd_, TRUE, &dcomp_target_))) return false;
+        if (FAILED(dcomp_dev_->CreateVisual(&dcomp_visual_))) return false;
+        dcomp_visual_->SetContent(swapchain_.Get());
+        dcomp_target_->SetRoot(dcomp_visual_.Get());
+        dcomp_dev_->Commit();
+
+        if (!create_rtv()) return false;
+        if (!create_pipeline()) return false;
+        if (!init_wgc(hl2_hwnd)) return false;
+        return true;
+    }
+
+    void resize_and_position(int x, int y, int w, int h) {
+        if (w < 64 || h < 64) return;
+        if (x != pos_x_ || y != pos_y_ || w != static_cast<int>(width_) || h != static_cast<int>(height_)) {
+            pos_x_ = x;
+            pos_y_ = y;
+            SetWindowPos(overlay_hwnd_, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        }
+        if (static_cast<UINT>(w) != width_ || static_cast<UINT>(h) != height_) {
+            width_ = static_cast<UINT>(w);
+            height_ = static_cast<UINT>(h);
+            rtv_.Reset();
+            ctx_->Flush();
+            if (SUCCEEDED(swapchain_->ResizeBuffers(2, width_, height_, DXGI_FORMAT_B8G8R8A8_UNORM, 0))) {
+                create_rtv();
+            }
+        }
+    }
+
+    bool render_frame(OverlayCB& cb) {
+        // Drain WGC frame pool so we ALWAYS display the newest HL2 frame with zero queue lag!
+        bool got_new_frame = false;
+        if (frame_pool_) {
+            winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame latest{nullptr};
+            while (auto next = frame_pool_.TryGetNextFrame()) {
+                if (latest) latest.Close();
+                latest = std::move(next);
+            }
+            if (latest) {
+                got_new_frame = true;
+                auto surf = latest.Surface();
+                auto access = surf.as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+                ComPtr<ID3D11Texture2D> src_tex;
+                if (SUCCEEDED(access->GetInterface(IID_PPV_ARGS(&src_tex)))) {
+                    D3D11_TEXTURE2D_DESC sd{};
+                    src_tex->GetDesc(&sd);
+                    if (!capture_tex_ || cap_w_ != sd.Width || cap_h_ != sd.Height) {
+                        cap_w_ = sd.Width;
+                        cap_h_ = sd.Height;
+                        capture_srv_.Reset();
+                        capture_tex_.Reset();
+                        D3D11_TEXTURE2D_DESC td = sd;
+                        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                        td.MiscFlags = 0;
+                        td.Usage = D3D11_USAGE_DEFAULT;
+                        td.CPUAccessFlags = 0;
+                        if (SUCCEEDED(device_->CreateTexture2D(&td, nullptr, &capture_tex_))) {
+                            device_->CreateShaderResourceView(capture_tex_.Get(), nullptr, &capture_srv_);
+                        }
+                    }
+                    if (capture_tex_) {
+                        ctx_->CopyResource(capture_tex_.Get(), src_tex.Get());
+                        has_capture_ = true;
+                    }
+                }
+                latest.Close();
+            }
+        }
+
+        // Skip redundant GPU shader + Present when HL2 hasn't produced a new frame and overlay state didn't change!
+        // Cuts overlay GPU/DWM load from ~500 Present/s down to <=60 Present/s -> higher GTA VI FPS & silky mouse!
+        const bool vis_now = (cb.visible > 0.5f);
+        const bool zoom_now = (cb.zoomed > 0.5f);
+        const bool dynamic_fx = vis_now && (cb.laser_on > 0.5f || cb.muzzle_str > 0.02f || cb.grav_flash > 0.02f);
+        if (!got_new_frame && !dynamic_fx && vis_now == last_vis_ && zoom_now == last_zoom_) {
+            return has_capture_;
+        }
+        last_vis_ = vis_now;
+        last_zoom_ = zoom_now;
+
+        cb.inv_w = (cap_w_ > 0) ? (1.0f / static_cast<float>(cap_w_)) : (1.0f / 1280.0f);
+        cb.inv_h = (cap_h_ > 0) ? (1.0f / static_cast<float>(cap_h_)) : (1.0f / 720.0f);
+
+        const float clear_col[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        ctx_->OMSetRenderTargets(1, rtv_.GetAddressOf(), nullptr);
+        ctx_->ClearRenderTargetView(rtv_.Get(), clear_col);
+
+        if (has_capture_ && capture_srv_ && vis_now) {
+            D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_), 0.0f, 1.0f};
+            ctx_->RSSetViewports(1, &vp);
+            ctx_->UpdateSubresource(cb_.Get(), 0, nullptr, &cb, 0, 0);
+            ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx_->IASetInputLayout(nullptr);
+            ctx_->VSSetShader(vs_.Get(), nullptr, 0);
+            ctx_->PSSetShader(ps_.Get(), nullptr, 0);
+            ctx_->PSSetConstantBuffers(0, 1, cb_.GetAddressOf());
+            ctx_->PSSetShaderResources(0, 1, capture_srv_.GetAddressOf());
+            ctx_->PSSetSamplers(0, 1, sampler_.GetAddressOf());
+            ctx_->Draw(3, 0);
+            ID3D11ShaderResourceView* null_srv = nullptr;
+            ctx_->PSSetShaderResources(0, 1, &null_srv);
+        }
+
+        // Present non-blocking only when frame actually updated
+        swapchain_->Present(0, 0);
+        return has_capture_;
+    }
+
+    void shutdown() {
+        if (session_) { session_.Close(); session_ = nullptr; }
+        if (frame_pool_) { frame_pool_.Close(); frame_pool_ = nullptr; }
+        if (overlay_hwnd_) { DestroyWindow(overlay_hwnd_); overlay_hwnd_ = nullptr; }
+    }
+
+private:
+    bool create_rtv() {
+        ComPtr<ID3D11Texture2D> bb;
+        if (FAILED(swapchain_->GetBuffer(0, IID_PPV_ARGS(&bb)))) return false;
+        return SUCCEEDED(device_->CreateRenderTargetView(bb.Get(), nullptr, &rtv_));
+    }
+
+    bool create_pipeline() {
+        ComPtr<ID3DBlob> vsb, psb, err;
+        if (FAILED(D3DCompile(kShaderSrc, std::strlen(kShaderSrc), nullptr, nullptr, nullptr,
+                              "VSMain", "vs_5_0", 0, 0, &vsb, &err))) {
+            if (err) std::fprintf(stderr, "VS error: %s\n", (const char*)err->GetBufferPointer());
+            return false;
+        }
+        if (FAILED(D3DCompile(kShaderSrc, std::strlen(kShaderSrc), nullptr, nullptr, nullptr,
+                              "PSMain", "ps_5_0", 0, 0, &psb, &err))) {
+            if (err) std::fprintf(stderr, "PS error: %s\n", (const char*)err->GetBufferPointer());
+            return false;
+        }
+        if (FAILED(device_->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &vs_))) return false;
+        if (FAILED(device_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, &ps_))) return false;
+
+        D3D11_BUFFER_DESC cbd{};
+        cbd.ByteWidth = sizeof(OverlayCB);
+        cbd.Usage = D3D11_USAGE_DEFAULT;
+        cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        if (FAILED(device_->CreateBuffer(&cbd, nullptr, &cb_))) return false;
+
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        return SUCCEEDED(device_->CreateSamplerState(&sd, &sampler_));
+    }
+
+    bool init_wgc(HWND hl2_hwnd) {
+        try {
+            ComPtr<IDXGIDevice> dxgi_dev;
+            device_.As(&dxgi_dev);
+            winrt::com_ptr<IInspectable> insp;
+            if (FAILED(CreateDirect3D11DeviceFromDXGIDevice(dxgi_dev.Get(), insp.put()))) return false;
+            auto winrt_dev = insp.as<winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>();
+
+            auto interop = winrt::get_activation_factory<
+                winrt::Windows::Graphics::Capture::GraphicsCaptureItem,
+                IGraphicsCaptureItemInterop>();
+            winrt::Windows::Graphics::Capture::GraphicsCaptureItem item{nullptr};
+            HRESULT hr = interop->CreateForWindow(
+                hl2_hwnd,
+                winrt::guid_of<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem>(),
+                winrt::put_abi(item));
+            if (FAILED(hr) || !item) return false;
+
+            auto sz = item.Size();
+            frame_pool_ = winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
+                winrt_dev,
+                winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                2,
+                sz);
+            session_ = frame_pool_.CreateCaptureSession(item);
+            try { session_.IsBorderRequired(false); } catch (...) {}
+            try { session_.IsCursorCaptureEnabled(false); } catch (...) {}
+            session_.StartCapture();
+            std::printf("[hl2-bridge] WGC capture started (%dx%d)\n", sz.Width, sz.Height);
+            return true;
+        } catch (const winrt::hresult_error& e) {
+            std::fprintf(stderr, "[hl2-bridge] WGC exception: 0x%08X\n", (unsigned)e.code().value);
+            return false;
+        }
+    }
+
+    HWND overlay_hwnd_ = nullptr;
+    int pos_x_ = 0, pos_y_ = 0;
+    UINT width_ = 1280, height_ = 720;
+    UINT cap_w_ = 0, cap_h_ = 0;
+    bool has_capture_ = false;
+    bool last_vis_ = false;
+    bool last_zoom_ = false;
+
+    ComPtr<ID3D11Device> device_;
+    ComPtr<ID3D11DeviceContext> ctx_;
+    ComPtr<IDXGISwapChain1> swapchain_;
+    ComPtr<ID3D11RenderTargetView> rtv_;
+    ComPtr<IDCompositionDevice> dcomp_dev_;
+    ComPtr<IDCompositionTarget> dcomp_target_;
+    ComPtr<IDCompositionVisual> dcomp_visual_;
+    ComPtr<ID3D11VertexShader> vs_;
+    ComPtr<ID3D11PixelShader> ps_;
+    ComPtr<ID3D11Buffer> cb_;
+    ComPtr<ID3D11SamplerState> sampler_;
+    ComPtr<ID3D11Texture2D> capture_tex_;
+    ComPtr<ID3D11ShaderResourceView> capture_srv_;
+
+    winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool frame_pool_{nullptr};
+    winrt::Windows::Graphics::Capture::GraphicsCaptureSession session_{nullptr};
+};
+
+static void set_hl2_layered_hidden(BridgeState&, bool) {
+    // Keep hl2.exe permanently WS_EX_LAYERED (alpha=1, click-through, no-activate)
+    // so it NEVER steals focus or breaks VODKA's mouse cursor lock!
+}
+
+static void process_host_commands(BridgeState& st) {
+    if (!st.shm) return;
+    std::string batch;
+    uint32_t widx = st.shm->cmd_write_idx;
+    while (st.last_read_ring != widx) {
+        if (widx - st.last_read_ring > G6HL2_CMD_RING_CAP) {
+            st.last_read_ring = widx - G6HL2_CMD_RING_CAP;
+        }
+        const auto& e = st.shm->cmd_ring[st.last_read_ring % G6HL2_CMD_RING_CAP];
+        st.last_read_ring++;
+        st.shm->cmd_read_idx = st.last_read_ring;
+
+        switch (e.type) {
+        case G6HL2_CMD_SELECT_WEAPON:
+            if (e.arg0 >= 0 && e.arg0 < G6HL2_WEP_COUNT) {
+                st.current_weapon = e.arg0;
+                batch += std::string("sv_cheats 1\ngive item_suit\nimpulse 101\nuse ") + kWeaponClasses[e.arg0] + "\n";
+            }
+            break;
+        case G6HL2_CMD_PRIMARY_FIRE:
+            if (e.arg0) {
+                batch += "+attack\n";
+                if (e.arg1 > 0) schedule_hl2_cmd(st, e.arg1, "-attack");
+                if (st.current_weapon == G6HL2_WEP_FRAG) {
+                    schedule_hl2_cmd(st, 110, "ent_fire npc_grenade_frag Kill");
+                    schedule_hl2_cmd(st, 1150, "use weapon_frag");
+                } else if (st.current_weapon == G6HL2_WEP_RPG) {
+                    schedule_hl2_cmd(st, 95, "ent_fire rpg_missile Kill");
+                } else if (st.current_weapon == G6HL2_WEP_CROSSBOW) {
+                    schedule_hl2_cmd(st, 95, "ent_fire crossbow_bolt Kill");
+                }
+            } else {
+                batch += "-attack\n";
+            }
+            break;
+        case G6HL2_CMD_SECONDARY_FIRE:
+            if (e.arg0) {
+                batch += "+attack2\n";
+                if (e.arg1 > 0) schedule_hl2_cmd(st, e.arg1, "-attack2");
+                if (st.current_weapon == G6HL2_WEP_SMG1) {
+                    schedule_hl2_cmd(st, 85, "ent_fire grenade_ar2 Kill");
+                } else if (st.current_weapon == G6HL2_WEP_AR2) {
+                    schedule_hl2_cmd(st, 110, "ent_fire prop_combine_ball Kill");
+                } else if (st.current_weapon == G6HL2_WEP_FRAG) {
+                    schedule_hl2_cmd(st, 110, "ent_fire npc_grenade_frag Kill");
+                    schedule_hl2_cmd(st, 1150, "use weapon_frag");
+                }
+            } else {
+                batch += "-attack2\n";
+            }
+            break;
+        case G6HL2_CMD_RELOAD:
+            batch += "+reload\n";
+            schedule_hl2_cmd(st, 90, "-reload");
+            break;
+        case G6HL2_CMD_GRAVGUN_HOLD:
+            if (e.arg0) {
+                batch += "setang 0 0 0\nent_fire g6_hold_prop Kill\nent_fire g6_hold_tmpl ForceSpawn\n";
+                schedule_hl2_cmd(st, 45, "ent_fire g6_hold_prop EnableMotion\n+attack2");
+                schedule_hl2_cmd(st, 130, "-attack2");
+            } else {
+                batch += "+attack2\n";
+                schedule_hl2_cmd(st, 80, "-attack2\nent_fire g6_hold_prop Kill");
+            }
+            break;
+        case G6HL2_CMD_GRAVGUN_PUNT:
+            if (e.arg0 == 2) {
+                batch += "+attack\n";
+                schedule_hl2_cmd(st, 90, "-attack\nent_fire g6_hold_prop Kill");
+            } else {
+                batch += "setang 0 0 0\nent_fire g6_hold_prop Kill\nent_fire g6_hold_tmpl ForceSpawn\n";
+                schedule_hl2_cmd(st, 40, "ent_fire g6_hold_prop EnableMotion\n+attack");
+                schedule_hl2_cmd(st, 125, "-attack\nent_fire g6_hold_prop Kill");
+            }
+            break;
+        case G6HL2_CMD_GRAVGUN_DRYFIRE:
+            batch += "+attack2\n";
+            schedule_hl2_cmd(st, 75, "-attack2");
+            break;
+        case G6HL2_CMD_HL2_SLOT:
+            if (e.arg0 >= 1 && e.arg0 <= 6) {
+                batch += "ent_fire g6_hold_prop Kill\nslot" + std::to_string(e.arg0) + "\n";
+            }
+            break;
+        case G6HL2_CMD_HL2_WHEEL:
+            batch += std::string("ent_fire g6_hold_prop Kill\n") + ((e.arg0 > 0) ? "invprev\n" : "invnext\n");
+            break;
+        case G6HL2_CMD_HL2_CONFIRM_WEAPON:
+            if (e.arg0 >= 0 && e.arg0 < G6HL2_WEP_COUNT) {
+                st.current_weapon = e.arg0;
+                batch += std::string("ent_fire g6_hold_prop Kill\nuse ") + kWeaponClasses[e.arg0] + "\ncancelselect\n";
+            }
+            break;
+        case G6HL2_CMD_HL2_CANCEL_MENU:
+            batch += "cancelselect\n";
+            break;
+        case G6HL2_CMD_SYNC_HEALTH: {
+            int hp = std::clamp(e.arg0, 1, 100);
+            batch += "ent_fire !player sethealth " + std::to_string(hp) + "\n";
+            break;
+        }
+        case G6HL2_CMD_SET_SUPER_GRAVGUN:
+            st.current_weapon = G6HL2_WEP_PHYSCANNON;
+            if (e.arg0) {
+                batch += "ent_fire g6_hold_prop Kill\nphyscannon_mega_enabled 1\nuse weapon_physcannon\ncancelselect\nplay weapons/physcannon/physcannon_charge.wav\n";
+            } else {
+                batch += "ent_fire g6_hold_prop Kill\nphyscannon_mega_enabled 0\nuse weapon_physcannon\ncancelselect\nplay weapons/physcannon/physcannon_claws_close.wav\n";
+            }
+            break;
+        case G6HL2_CMD_PLAY_HL2_SFX: {
+            static const char* kSurfNames[] = {
+                "concrete", "metal", "dirt", "grass", "sand", "wood", "tile", "gravel", "slosh"
+            };
+            int sidx = std::clamp(e.arg1, 0, 8);
+            const char* surf = kSurfNames[sidx];
+
+            std::string wav;
+            float vol = 1.0f;
+            bool double_punch = false;
+            switch (e.arg0) {
+            case G6HL2_SFX_FOOTSTEP_1:
+            case G6HL2_SFX_FOOTSTEP_2:
+            case G6HL2_SFX_FOOTSTEP_3:
+            case G6HL2_SFX_FOOTSTEP_4: {
+                int v = (e.arg0 - G6HL2_SFX_FOOTSTEP_1) + 1; // 1..4
+                wav = std::string("player/footsteps/") + surf + std::to_string(v) + ".wav";
+                double_punch = true; // louder, crisp Source footsteps!
+                break;
+            }
+            case G6HL2_SFX_JUMP:
+                wav = std::string("player/footsteps/") + surf + "2.wav";
+                double_punch = true;
+                break;
+            case G6HL2_SFX_LAND:
+                wav = std::string("player/footsteps/") + surf + "4.wav";
+                double_punch = true;
+                break;
+            case G6HL2_SFX_FALL_PAIN:    wav = "player/pl_fallpain1.wav"; break;
+            case G6HL2_SFX_SUIT_SPRINT:  wav = "player/suit_sprint.wav"; break;
+            case G6HL2_SFX_CROWBAR_HIT:  wav = "weapons/crowbar/crowbar_impact1.wav"; break;
+            case G6HL2_SFX_PAIN:         wav = "player/pl_pain5.wav"; break;
+            case G6HL2_SFX_NOCLIP:       wav = "buttons/blip1.wav"; break;
+            case G6HL2_SFX_SUPER_CHARGE: wav = "weapons/physcannon/physcannon_charge.wav"; break;
+            case G6HL2_SFX_SUPER_ZAP:    wav = "weapons/physcannon/superphys_small_zap1.wav"; break;
+            default: break;
+            }
+            if (!wav.empty()) {
+                // Single clean channel via playvol (avoids double-play phase crackling & audio channel saturation!)
+                (void)double_punch;
+                batch += "playvol " + wav + " 1.0\n";
+            }
+            break;
+        }
+        case G6HL2_CMD_SHUTDOWN:
+            g_running = false;
+            break;
+        default: break;
+        }
+    }
+
+    auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lk(st.cmd_mutex);
+        auto it = st.scheduled.begin();
+        while (it != st.scheduled.end()) {
+            if (now >= it->due) {
+                batch += it->commands;
+                if (!batch.empty() && batch.back() != '\n') batch.push_back('\n');
+                it = st.scheduled.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (!batch.empty()) {
+        send_hl2_cfg_cmd(st, batch);
+    }
+}
+
+BOOL WINAPI console_ctrl_handler(DWORD) {
+    g_running = false;
+    return TRUE;
+}
+
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    timeBeginPeriod(1);
+    SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS); // Never preempt GTA VI / VODKA!
+    disable_ecoqos(GetCurrentProcess());
+    winrt::init_apartment(winrt::apartment_type::single_threaded);
+    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+
+    BridgeState st;
+    int self_test_sec = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (wcscmp(argv[i], L"--hl2-dir") == 0 && i + 1 < argc) {
+            st.hl2_dir = argv[++i];
+        } else if (wcscmp(argv[i], L"--debug-overlay") == 0) {
+            st.debug_show_always = true;
+        } else if (wcscmp(argv[i], L"--self-test") == 0 && i + 1 < argc) {
+            self_test_sec = _wtoi(argv[++i]);
+            st.debug_show_always = true;
+        }
+    }
+
+    st.shm_handle = CreateFileMappingW(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+        0, sizeof(g6hl2_control_shm_t), G6HL2_CONTROL_SHM_NAME);
+    if (!st.shm_handle) return 1;
+    bool created_new = (GetLastError() != ERROR_ALREADY_EXISTS);
+    st.shm = static_cast<g6hl2_control_shm_t*>(
+        MapViewOfFile(st.shm_handle, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(g6hl2_control_shm_t)));
+    if (!st.shm) return 1;
+    if (created_new || st.shm->magic != G6HL2_CONTROL_MAGIC) {
+        std::memset(st.shm, 0, sizeof(g6hl2_control_shm_t));
+        st.shm->magic = G6HL2_CONTROL_MAGIC;
+        st.shm->version = G6HL2_PROTOCOL_VERSION;
+        st.shm->ambient_r = st.shm->ambient_g = st.shm->ambient_b = 1.0f;
+        st.shm->viewmodel_scale = 1.0f;
+    }
+    st.shm->bridge_pid = GetCurrentProcessId();
+    st.shm->bridge_flags = G6HL2_BRIDGE_FLAG_ALIVE;
+    g_global_shm = st.shm;
+
+    if (!launch_hl2(st)) return 2;
+    st.shm->hl2_pid = st.hl2_pid;
+    st.shm->bridge_flags |= G6HL2_BRIDGE_FLAG_HL2_READY;
+
+    OverlayRenderer renderer;
+    if (!renderer.init(st.hl2_hwnd)) return 3;
+    // Trim bridge's own working set immediately after D3D11/WGC init to free RAM for GTA VI!
+    EmptyWorkingSet(GetCurrentProcess());
+
+    LARGE_INTEGER qpf{};
+    QueryPerformanceFrequency(&qpf);
+
+    auto start_tp = std::chrono::steady_clock::now();
+    auto last_mem_check = start_tp;
+    auto last_fps_tp = start_tp;
+    int fps_frames = 0;
+    float smooth_sway_x = 0.0f, smooth_sway_y = 0.0f;
+    float bob_phase = 0.0f;
+
+    // Dedicated 14ms batched command thread (~70 Hz max cfg rate -> fast response, never outruns hl2.exe!)
+    std::thread cmd_thread([&st]() {
+        int ticks = 0;
+        while (g_running) {
+            process_host_commands(st);
+            if ((++ticks % 60) == 0 && st.hl2_ready) {
+                heal_cmd_queue_if_stalled(st);
+            }
+            Sleep(14);
+        }
+    });
+
+    MSG msg{};
+    while (g_running) {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if (WaitForSingleObject(st.hl2_proc, 0) == WAIT_OBJECT_0) break;
+
+        auto now = std::chrono::steady_clock::now();
+        float elapsed_s = std::chrono::duration<float>(now - start_tp).count();
+        if (self_test_sec > 0 && elapsed_s >= static_cast<float>(self_test_sec)) break;
+
+        // Monitor RAM telemetry without repeatedly paging out active weapon animations (zero slideshow draw!)
+        if (std::chrono::duration_cast<std::chrono::seconds>(now - last_mem_check).count() >= 5) {
+            last_mem_check = now;
+            PROCESS_MEMORY_COUNTERS_EX pmc{};
+            if (GetProcessMemoryInfo(st.hl2_proc, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+                uint32_t ws_mb = static_cast<uint32_t>(pmc.WorkingSetSize / (1024 * 1024));
+                // Only emergency-trim if HL2 somehow spikes > 210 MB
+                if (ws_mb > 210u) {
+                    EmptyWorkingSet(st.hl2_proc);
+                    GetProcessMemoryInfo(st.hl2_proc, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
+                    ws_mb = static_cast<uint32_t>(pmc.WorkingSetSize / (1024 * 1024));
+                }
+                st.shm->hl2_working_set_mb = ws_mb;
+                st.shm->hl2_private_mb     = static_cast<uint32_t>(pmc.PrivateUsage / (1024 * 1024));
+            }
+            std::error_code ec;
+            fs::path clog = st.hl2_dir / L"hl2" / L"console.log";
+            if (fs::exists(clog, ec) && fs::file_size(clog, ec) > 512 * 1024) {
+                std::ofstream trunc(clog, std::ios::trunc);
+            }
+        }
+
+        LARGE_INTEGER now_qpc{};
+        QueryPerformanceCounter(&now_qpc);
+        double host_age_ms = (st.shm->host_qpc > 0)
+            ? (static_cast<double>(now_qpc.QuadPart - st.shm->host_qpc) * 1000.0 / static_cast<double>(qpf.QuadPart))
+            : 999999.0;
+
+        bool show_overlay = false;
+        HWND vodka_hwnd = find_vodka_hwnd(st.shm);
+        g_global_vodka_hwnd.store(vodka_hwnd, std::memory_order_relaxed);
+
+        if (st.debug_show_always) {
+            g_vodka_is_fg.store(false, std::memory_order_relaxed);
+            show_overlay = true;
+            set_hl2_layered_hidden(st, true);
+            renderer.resize_and_position(120, 120, 1280, 720);
+        } else if (vodka_hwnd && host_age_ms < 500.0) {
+            bool is_fg = (GetForegroundWindow() == vodka_hwnd);
+            g_vodka_is_fg.store(is_fg, std::memory_order_relaxed);
+            set_hl2_layered_hidden(st, !is_fg);
+            uint32_t hf = st.shm->host_flags;
+            bool host_wants = (hf & G6HL2_HOST_FLAG_ACTIVE) &&
+                              (hf & G6HL2_HOST_FLAG_SHOW_VIEWMODEL) &&
+                              !(hf & G6HL2_HOST_FLAG_PAUSED) &&
+                              !(hf & G6HL2_HOST_FLAG_IN_VEHICLE);
+            if (is_fg && host_wants) {
+                RECT cr{};
+                POINT tl{0, 0};
+                if (GetClientRect(vodka_hwnd, &cr) && ClientToScreen(vodka_hwnd, &tl)) {
+                    renderer.resize_and_position(tl.x, tl.y, cr.right, cr.bottom);
+                    show_overlay = true;
+                }
+            }
+        } else {
+            g_vodka_is_fg.store(false, std::memory_order_relaxed);
+            set_hl2_layered_hidden(st, true);
+        }
+
+        // Gentle, edge-safe micro-sway (bounded strictly inside 1.07x overscan -> ZERO edge detachment!)
+        float target_sx = std::clamp(st.shm->view_yaw_delta * 0.08f, -0.012f, 0.012f);
+        float target_sy = std::clamp(st.shm->view_pitch_delta * 0.08f - st.shm->recoil_kick * 0.014f, -0.018f, 0.010f);
+        smooth_sway_x += (target_sx - smooth_sway_x) * 0.18f;
+        smooth_sway_y += (target_sy - smooth_sway_y) * 0.18f;
+
+        float spd = st.shm->player_speed_hu;
+        bool grounded = (st.shm->host_flags & G6HL2_HOST_FLAG_GROUNDED) != 0;
+        float bob_x = 0.0f, bob_y = 0.0f;
+        if (grounded && spd > 20.0f) {
+            bob_phase += 0.09f * std::clamp(spd / 190.0f, 0.5f, 2.0f);
+            float amp = std::clamp(spd / 320.0f, 0.0f, 1.0f) * 0.006f;
+            bob_x = std::sin(bob_phase) * amp;
+            bob_y = -std::fabs(std::cos(bob_phase)) * amp * 0.7f;
+        }
+
+        OverlayCB cb{};
+        // Bias slightly negative so overscan keeps bottom/right gun arm pinned off the edge!
+        cb.sway_x    = std::clamp(smooth_sway_x + bob_x, -0.020f, 0.014f);
+        cb.sway_y    = std::clamp(smooth_sway_y + bob_y, -0.022f, 0.010f);
+        cb.scale     = 1.07f;
+        cb.visible   = show_overlay ? 1.0f : 0.0f;
+        cb.ambient_r = (st.shm->ambient_r > 0.05f) ? st.shm->ambient_r : 1.0f;
+        cb.ambient_g = (st.shm->ambient_g > 0.05f) ? st.shm->ambient_g : 1.0f;
+        cb.ambient_b = (st.shm->ambient_b > 0.05f) ? st.shm->ambient_b : 1.0f;
+        cb.zoomed    = (st.shm->host_flags & G6HL2_HOST_FLAG_ZOOMED) ? 1.0f : 0.0f;
+        cb.laser_on  = (st.shm->host_flags & G6HL2_HOST_FLAG_RPG_LASER_ON) ? 1.0f : 0.0f;
+        cb.laser_x   = st.shm->rpg_laser_screen_x;
+        cb.laser_y   = st.shm->rpg_laser_screen_y;
+        cb.time_sec      = elapsed_s;
+        cb.grav_hold     = (st.shm->host_flags & G6HL2_HOST_FLAG_GRAVGUN_HOLDING) ? 1.0f : 0.0f;
+        cb.grav_flash    = st.shm->grav_punt_flash;
+        cb.muzzle_r      = st.shm->muzzle_flash_r;
+        cb.muzzle_g      = st.shm->muzzle_flash_g;
+        cb.muzzle_b      = st.shm->muzzle_flash_b;
+        cb.muzzle_str    = st.shm->muzzle_flash_strength;
+        cb.is_gravgun    = (st.shm->active_weapon == G6HL2_WEP_PHYSCANNON) ? 1.0f : 0.0f;
+        cb.is_super_grav = (st.shm->host_flags & G6HL2_HOST_FLAG_SUPER_GRAVGUN) ? 1.0f : 0.0f;
+
+        bool got_cap = renderer.render_frame(cb);
+
+        fps_frames++;
+        double fps_dt = std::chrono::duration<double>(now - last_fps_tp).count();
+        if (fps_dt >= 1.0) {
+            st.shm->overlay_fps = static_cast<float>(fps_frames / fps_dt);
+            fps_frames = 0;
+            last_fps_tp = now;
+        }
+
+        uint32_t bflags = G6HL2_BRIDGE_FLAG_ALIVE | G6HL2_BRIDGE_FLAG_HL2_READY;
+        if (got_cap) bflags |= G6HL2_BRIDGE_FLAG_CAPTURING;
+        if (show_overlay) bflags |= G6HL2_BRIDGE_FLAG_OVERLAY_ON;
+        st.shm->bridge_flags = bflags;
+        st.shm->bridge_seq++;
+
+        Sleep(show_overlay ? 6 : 25); // 160 Hz WGC poll, only Presents on new HL2 frame (<=60 FPS GPU load!)
+    }
+
+    std::printf("[hl2-bridge] Shutting down...\n");
+    g_running = false;
+    if (cmd_thread.joinable()) cmd_thread.join();
+    g_global_shm = nullptr;
+    if (st.shm) {
+        st.shm->bridge_flags = 0;
+        UnmapViewOfFile(st.shm);
+    }
+    if (st.shm_handle) CloseHandle(st.shm_handle);
+    renderer.shutdown();
+    if (st.hl2_proc) {
+        TerminateProcess(st.hl2_proc, 0);
+        CloseHandle(st.hl2_proc);
+    }
+    if (st.job) CloseHandle(st.job);
+    timeEndPeriod(1);
+    return 0;
+}

@@ -1,0 +1,7 @@
+"UnlitGeneric"
+{
+	"$basetexture" "vgui/white"
+	"$color" "[0 0 1]"
+	"$nofog" 1
+	"$nodecal" 1
+}
