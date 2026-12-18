@@ -219,6 +219,43 @@ int main() {
         assert(sim.horiz_speed_hu() > 600.0f);
     }
 
-    std::printf("[PASS] All 7 rewritten Source/GoldSrc kinematic movement & collision tests passed!\n");
+    // 8. Source Ramp Surf (45-deg side ramp z = x on right side -> holding D glides & accelerates along +Y!)
+    {
+        auto surf_ray = [](void*, Vec3f from, Vec3f to) -> TraceHit {
+            TraceHit out{};
+            // Ramp plane: z = x (normal = (-0.7071, 0, 0.7071)), extends along Y
+            float f0 = from.z - from.x;
+            float f1 = to.z - to.x;
+            if (f0 >= -0.05f && f1 <= 0.0f && (f0 - f1) > 1e-5f) {
+                float t = std::clamp(f0 / (f0 - f1), 0.0f, 1.0f);
+                out.hit = true;
+                out.fraction = t;
+                out.point = {from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t, from.z + (to.z - from.z) * t};
+                out.normal = {-0.70710678f, 0.0f, 0.70710678f};
+            }
+            return out;
+        };
+        WorldCollision surf_col{surf_ray, nullptr, nullptr};
+        SourceMovementSim sim;
+        // Start just above the 45-deg ramp moving forward along +Y at 320 hu/s
+        sim.reset({2.0f, 0.0f, 3.05f}, {0.0f, 320.0f * kHuToMeters, -1.0f}, false);
+        SourceMoveInput in{};
+        in.side_move = 1.0f; // Hold D into the ramp on the right!
+        in.view_forward = {0.0f, 1.0f, 0.0f};
+        in.view_right   = {1.0f, 0.0f, 0.0f};
+        int surf_ticks = 0;
+        for (int i = 0; i < 120; ++i) {
+            sim.step(sim.pos_m(), in, 1.0f / 60.0f, surf_col);
+            if (sim.state.surfing) surf_ticks++;
+        }
+        std::printf("[TEST] Ramp-Surf: surf_ticks=%d, vel=%.1f hu/s, dist_y=%.2f m\n",
+                    surf_ticks, sim.horiz_speed_hu(), sim.pos_m().y);
+        std::fflush(stdout);
+        assert(surf_ticks >= 60);
+        assert(sim.horiz_speed_hu() > 500.0f);
+        assert(sim.pos_m().y > 15.0f);
+    }
+
+    std::printf("[PASS] All 8 rewritten Source/GoldSrc kinematic movement, surf & collision tests passed!\n");
     return 0;
 }

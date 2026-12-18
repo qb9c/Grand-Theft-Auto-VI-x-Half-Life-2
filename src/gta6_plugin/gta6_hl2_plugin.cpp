@@ -2186,7 +2186,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         return st;
     if (g_host)
         return VISE_ERR_ALREADY_REGISTERED;
-    if (const auto st = vise::fill_info(info, "GTA6-HL2-Mashup", "1.7.5", "qb9c");
+    if (const auto st = vise::fill_info(info, "GTA6-HL2-Mashup", "1.8.0", "qb9c");
         st != VISE_OK)
         return st;
 
@@ -2201,7 +2201,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         (void)host->register_hud(host->ctx, on_hud, nullptr, &g_hud_handle);
     }
 
-    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v1.7.5 initialized (Water Entry-Speed Keep + Snappy HL1 WON + Low-Overhead 60Hz Bridge)");
+    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v1.8.0 initialized (Source Ramp Surf + 3 Move Modes + Water Entry-Speed Keep + Clean Audio)");
     return VISE_OK;
 }
 
@@ -2226,6 +2226,6 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
         CloseHandle(g_shm_handle);
         g_shm_handle = nullptr;
     }
-    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v1.7.5 shutdown cleanly");
+    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v1.8.0 shutdown cleanly");
     g_host = vise::Host(nullptr);
 }

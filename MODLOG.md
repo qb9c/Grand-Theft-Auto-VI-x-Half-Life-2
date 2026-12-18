@@ -164,3 +164,14 @@
 - **Snappy HL1 WON Bhop (`source_movement.hpp`):** Upgraded `MoveMode::HL1Won` to `air_accelerate = 26`, `air_speed_cap = 32` (with 100 Hz tickrate compensation), opening prestrafe hop boost up to `460 u/s`, and over-strafe anti-braking so `A`/`D` + mouse strafes feel immediately responsive and iconic at 45–60 FPS.
 - **Verified:** All 7 movement/collision unit tests PASS (`HL1 WON Bhop: jumps=6, vel=743.6 hu/s, peak_jump=1.14 m`), `vise-sdk-host.exe` PASS (`v1.7.5`), deployed to VODKA.
 - **Updated Release Archive:** `E:\gta6-hl2-mashup\release\GTA6-HL2-Mashup-v1.7.5.7z` (**292.7 KB**, 19 files, SHA-256 `A9E885D7A36CADCD9F9C4C80A313F9FF468077B1ADDCAE1C3CCB4F99A8D67665`).
+
+
+## 2026-12-19 — v1.8.0 Source Ramp Surfing & GitHub Auto-Updater
+- **Source Ramp Surfing (`source_movement.hpp`):**
+  - Added full 3D Source `ClipVelocity` + tangential slope acceleration (`apply_surf_slide`) on sloped surfaces (steep ramps/roofs/cliffs `0.18 <= normal.z < 0.72` and side-strafed medium slopes `0.72..0.88`), side-ray surf detection while airborne, and elevated surf `air_accelerate` (`120`) for classic CS:S / HL2 surf feel.
+  - Preserved head-on Ramp-Launch via normalized `uphill_align` angle check.
+- **Audio Stutter Fix (`hl2_gta6.cfg`, `hl2_bridge/main.cpp`, `gta6_hl2_plugin.cpp`):**
+  - Raised `snd_mixahead` `0.04 -> 0.12`, enabled `snd_mix_async 1` & `dsp_slow_cpu 1`, raised `datacachesize` `16 -> 32`, removed double-play `playvol+play` overlap, and added `0.22s` step cooldown.
+- **GitHub Auto-Updater (`scripts/update_mod.ps1`, `Update.bat`, `version.txt`, `scripts/launch_mashup.ps1`):**
+  - Automatically checks `qb9c/Grand-Theft-Auto-VI-x-Half-Life-2` latest GitHub Release on launch (5s timeout, `-NoUpdate` to skip), downloads `.7z`/`.zip`, verifies SHA-256 against `SHA256SUMS.txt`, extracts via 7-Zip or Windows 11 `tar.exe`, updates files while preserving `config.json`, and syncs `.asi` + `hl2_gta6.cfg`.
+- **Verified:** All 8 movement/surf/collision tests PASS (`Ramp-Surf: surf_ticks=120, vel=611.1 hu/s, dist_y=23.63 m`), `vise-sdk-host.exe` PASS (`v1.8.0`), live `update_mod.ps1` check PASS.
