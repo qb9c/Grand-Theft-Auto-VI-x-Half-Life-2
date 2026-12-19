@@ -147,15 +147,6 @@ struct HudSnapshot {
     };
     int dissolve_count;
     DissolveMarker dissolves[8];
-
-    // Real HL2 Developer Console (~) + cl_showpos overlay state
-    bool  console_open;
-    bool  showpos;
-    float pos_x, pos_y, pos_z;
-    float ang_pitch, ang_yaw;
-    int   con_line_count;
-    char  con_lines[16][96];
-    char  con_input[96];
 };
 
 // Plugin global state
@@ -182,10 +173,6 @@ bool   g_rpg_laser_on       = true;
 bool   g_crossbow_zoomed    = false;
 int32_t g_fp_cam            = 0;
 float  g_hl2_fov            = 90.0f;
-float  g_fp_yaw             = 0.0f;
-float  g_fp_pitch           = 0.0f;
-bool   g_fp_rot_init        = false;
-float  g_mouse_sens         = 2.2f; // Standard Source m_yaw 0.022 * sensitivity 2.2 (change via console 'sensitivity')
 
 vise::NativeHandle g_held_entity{};
 float              g_held_dist       = 3.4f;
@@ -211,375 +198,8 @@ int                g_stream_tick      = 0;
 std::vector<BulletDecal>   g_decals;
 std::vector<DissolvingPed> g_dissolving;
 
-// Authentic Half-Life 2 Developer Console (~) state
-bool                     g_console_open   = false;
-bool                     g_sv_cheats      = false;
-bool                     g_god_mode       = false;
-bool                     g_notarget_mode  = false;
-bool                     g_cl_showpos     = false;
-float                    g_host_timescale = 1.0f;
-std::string              g_con_input;
-std::vector<std::string> g_con_log;
-std::vector<std::string> g_con_history;
-int                      g_con_hist_idx   = -1;
-bool                     g_prev_tilde     = false;
-bool                     g_prev_vk[256]{};
-
 static void show_banner(const char* text, float seconds = 2.2f);
 static void push_bridge_cmd(g6hl2_cmd_type_t type, int32_t arg0 = 0, int32_t arg1 = 0);
-static HWND get_own_game_hwnd();
-
-static void con_print(const std::string& line) {
-    if (g_con_log.size() >= 64) g_con_log.erase(g_con_log.begin());
-    g_con_log.push_back(line);
-}
-
-static void con_init_once() {
-    static bool done = false;
-    if (done) return;
-    done = true;
-    con_print("Half-Life 2 Developer Console (type 'help' for commands)");
-    con_print("sv_cheats is 0. Type 'sv_cheats 1' to enable cheat commands.");
-}
-
-static void execute_console_command(
-    const std::string& raw,
-    vise::game::NativeInvoker inv,
-    vise::game::Player& player,
-    vise::game::Ped& ped,
-    vise::game::World& world)
-{
-    std::string s = raw;
-    while (!s.empty() && s.front() == ' ') s.erase(s.begin());
-    while (!s.empty() && s.back() == ' ')  s.pop_back();
-    if (s.empty()) return;
-
-    con_print("] " + s);
-    g_con_history.push_back(s);
-    g_con_hist_idx = -1;
-
-    // Split command and optional argument
-    std::string cmd, arg;
-    size_t sp = s.find(' ');
-    if (sp == std::string::npos) {
-        cmd = s;
-    } else {
-        cmd = s.substr(0, sp);
-        arg = s.substr(sp + 1);
-        while (!arg.empty() && arg.front() == ' ') arg.erase(arg.begin());
-    }
-    for (char& c : cmd) {
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    }
-
-    auto require_cheats = [&](const char* name) -> bool {
-        if (!g_sv_cheats) {
-            con_print(std::string("Can't use cheat command ") + name + " unless sv_cheats is set to 1.");
-            return false;
-        }
-        return true;
-    };
-
-    char buf[128];
-    if (cmd == "help") {
-        con_print("Commands: sv_cheats, sv_gravity, host_timescale, noclip, god, notarget,");
-        con_print("  impulse 101, cl_showpos, fov, sensitivity, viewmodel_fov,");
-        con_print("  sv_airaccelerate, sv_accelerate, sv_friction, sv_maxvelocity, kill, clear");
-    } else if (cmd == "clear") {
-        g_con_log.clear();
-    } else if (cmd == "sv_cheats") {
-        if (arg.empty()) {
-            std::snprintf(buf, sizeof(buf), "\"sv_cheats\" = \"%d\"", g_sv_cheats ? 1 : 0);
-            con_print(buf);
-        } else {
-            g_sv_cheats = (std::atoi(arg.c_str()) != 0);
-            std::snprintf(buf, sizeof(buf), "sv_cheats changed to %d", g_sv_cheats ? 1 : 0);
-            con_print(buf);
-        }
-    } else if (cmd == "sv_gravity") {
-        if (arg.empty()) {
-            std::snprintf(buf, sizeof(buf), "\"sv_gravity\" = \"%.1f\"", g_move.params.gravity);
-            con_print(buf);
-        } else {
-            float v = std::clamp(static_cast<float>(std::atof(arg.c_str())), 10.0f, 4000.0f);
-            g_move.params.gravity = v;
-            std::snprintf(buf, sizeof(buf), "sv_gravity = %.1f", v);
-            con_print(buf);
-        }
-    } else if (cmd == "host_timescale") {
-        if (arg.empty()) {
-            std::snprintf(buf, sizeof(buf), "\"host_timescale\" = \"%.2f\"", g_host_timescale);
-            con_print(buf);
-        } else if (require_cheats("host_timescale")) {
-            float v = std::clamp(static_cast<float>(std::atof(arg.c_str())), 0.1f, 3.0f);
-            g_host_timescale = v;
-            if (std::fabs(v - 1.0f) < 0.01f) {
-                world.reset_time_scale();
-                g_host_timescale = 1.0f;
-            } else {
-                world.set_time_scale(v, true);
-            }
-            std::snprintf(buf, sizeof(buf), "host_timescale = %.2f", g_host_timescale);
-            con_print(buf);
-        }
-    } else if (cmd == "noclip") {
-        if (require_cheats("noclip") && ped.valid() && ped.exists()) {
-            g_noclip = !g_noclip;
-            push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_NOCLIP, 0);
-            if (g_noclip) {
-                ped.set_entity_collision(false, true);
-                ped.set_has_gravity(false);
-                con_print("noclip ON");
-                show_banner("NOCLIP ON", 1.5f);
-            } else {
-                ped.set_entity_collision(true, true);
-                g6hl2::Vec3f exit_vel_m = {
-                    g_move.state.velocity_hu.x * g6hl2::kHuToMeters,
-                    g_move.state.velocity_hu.y * g6hl2::kHuToMeters,
-                    g_move.state.velocity_hu.z * g6hl2::kHuToMeters
-                };
-                auto p = ped.coords();
-                g_move.reset({p.x, p.y, p.z}, exit_vel_m, false);
-                con_print("noclip OFF");
-                show_banner("NOCLIP OFF", 1.2f);
-            }
-        }
-    } else if (cmd == "god") {
-        if (require_cheats("god")) {
-            g_god_mode = !g_god_mode;
-            player.set_invincible(g_god_mode);
-            con_print(g_god_mode ? "godmode ON" : "godmode OFF");
-        }
-    } else if (cmd == "notarget") {
-        if (require_cheats("notarget")) {
-            g_notarget_mode = !g_notarget_mode;
-            player.set_police_ignore(g_notarget_mode);
-            player.set_everyone_ignore(g_notarget_mode);
-            if (g_notarget_mode) player.clear_wanted_level();
-            con_print(g_notarget_mode ? "notarget ON" : "notarget OFF");
-        }
-    } else if (cmd == "impulse") {
-        if (arg == "101" && require_cheats("impulse 101")) {
-            player.heal();
-            push_bridge_cmd(G6HL2_CMD_IMPULSE_101, 0, 0);
-            con_print("HEV Suit & all weapons granted.");
-        } else {
-            con_print("Usage: impulse 101");
-        }
-    } else if (cmd == "cl_showpos") {
-        if (arg.empty()) {
-            std::snprintf(buf, sizeof(buf), "\"cl_showpos\" = \"%d\"", g_cl_showpos ? 1 : 0);
-            con_print(buf);
-        } else {
-            g_cl_showpos = (std::atoi(arg.c_str()) != 0);
-            std::snprintf(buf, sizeof(buf), "cl_showpos = %d", g_cl_showpos ? 1 : 0);
-            con_print(buf);
-        }
-    } else if (cmd == "sv_airaccelerate") {
-        if (arg.empty()) {
-            std::snprintf(buf, sizeof(buf), "\"sv_airaccelerate\" = \"%.1f\"", g_move.params.air_accelerate);
-            con_print(buf);
-        } else {
-            g_move.params.air_accelerate = std::clamp(static_cast<float>(std::atof(arg.c_str())), 1.0f, 1000.0f);
-            std::snprintf(buf, sizeof(buf), "sv_airaccelerate = %.1f", g_move.params.air_accelerate);
-            con_print(buf);
-        }
-    } else if (cmd == "sv_accelerate") {
-        if (arg.empty()) {
-            std::snprintf(buf, sizeof(buf), "\"sv_accelerate\" = \"%.1f\"", g_move.params.accelerate);
-            con_print(buf);
-        } else {
-            g_move.params.accelerate = std::clamp(static_cast<float>(std::atof(arg.c_str())), 1.0f, 100.0f);
-            std::snprintf(buf, sizeof(buf), "sv_accelerate = %.1f", g_move.params.accelerate);
-            con_print(buf);
-        }
-    } else if (cmd == "sv_friction") {
-        if (arg.empty()) {
-            std::snprintf(buf, sizeof(buf), "\"sv_friction\" = \"%.1f\"", g_move.params.friction);
-            con_print(buf);
-        } else {
-            g_move.params.friction = std::clamp(static_cast<float>(std::atof(arg.c_str())), 0.0f, 20.0f);
-            std::snprintf(buf, sizeof(buf), "sv_friction = %.1f", g_move.params.friction);
-            con_print(buf);
-        }
-    } else if (cmd == "sv_maxvelocity") {
-        if (arg.empty()) {
-            std::snprintf(buf, sizeof(buf), "\"sv_maxvelocity\" = \"%.0f\"", g_move.params.max_velocity);
-            con_print(buf);
-        } else {
-            g_move.params.max_velocity = std::clamp(static_cast<float>(std::atof(arg.c_str())), 200.0f, 6000.0f);
-            std::snprintf(buf, sizeof(buf), "sv_maxvelocity = %.0f", g_move.params.max_velocity);
-            con_print(buf);
-        }
-    } else if (cmd == "hl2_normspeed") {
-        if (arg.empty()) {
-            std::snprintf(buf, sizeof(buf), "\"hl2_normspeed\" = \"%.1f\"", g_move.params.norm_speed);
-            con_print(buf);
-        } else {
-            g_move.params.norm_speed = std::clamp(static_cast<float>(std::atof(arg.c_str())), 50.0f, 1000.0f);
-            std::snprintf(buf, sizeof(buf), "hl2_normspeed = %.1f", g_move.params.norm_speed);
-            con_print(buf);
-        }
-    } else if (cmd == "hl2_sprintspeed") {
-        if (arg.empty()) {
-            std::snprintf(buf, sizeof(buf), "\"hl2_sprintspeed\" = \"%.1f\"", g_move.params.sprint_speed);
-            con_print(buf);
-        } else {
-            g_move.params.sprint_speed = std::clamp(static_cast<float>(std::atof(arg.c_str())), 100.0f, 1500.0f);
-            std::snprintf(buf, sizeof(buf), "hl2_sprintspeed = %.1f", g_move.params.sprint_speed);
-            con_print(buf);
-        }
-    } else if (cmd == "viewmodel_fov") {
-        if (arg.empty()) {
-            con_print("Usage: viewmodel_fov <40..100>");
-        } else {
-            int fov = std::clamp(std::atoi(arg.c_str()), 40, 100);
-            push_bridge_cmd(G6HL2_CMD_VIEWMODEL_FOV, fov, 0);
-            std::snprintf(buf, sizeof(buf), "viewmodel_fov = %d", fov);
-            con_print(buf);
-        }
-    } else if (cmd == "fov") {
-        if (arg.empty()) {
-            std::snprintf(buf, sizeof(buf), "\"fov\" = \"%.0f\"", g_hl2_fov);
-            con_print(buf);
-        } else {
-            g_hl2_fov = std::clamp(static_cast<float>(std::atof(arg.c_str())), 60.0f, 120.0f);
-            std::snprintf(buf, sizeof(buf), "fov = %.0f", g_hl2_fov);
-            con_print(buf);
-        }
-    } else if (cmd == "sensitivity") {
-        if (arg.empty()) {
-            std::snprintf(buf, sizeof(buf), "\"sensitivity\" = \"%.2f\"", g_mouse_sens);
-            con_print(buf);
-        } else {
-            g_mouse_sens = std::clamp(static_cast<float>(std::atof(arg.c_str())), 0.1f, 12.0f);
-            std::snprintf(buf, sizeof(buf), "sensitivity = %.2f", g_mouse_sens);
-            con_print(buf);
-        }
-    } else if (cmd == "kill") {
-        if (ped.valid() && ped.exists()) {
-            ped.set_health(0, ped.handle(), true, false);
-            con_print("Player suicided.");
-        }
-    } else {
-        con_print("Unknown command \"" + cmd + "\" (type 'help')");
-    }
-    (void)inv;
-}
-
-static void poll_console_typing(
-    vise::game::NativeInvoker inv,
-    vise::game::Player& player,
-    vise::game::Ped& ped,
-    vise::game::World& world)
-{
-    auto just_pressed = [](int vk) -> bool {
-        bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
-        bool jp = down && !g_prev_vk[vk];
-        g_prev_vk[vk] = down;
-        return jp;
-    };
-
-    const bool shift = ((GetAsyncKeyState(VK_SHIFT) | GetAsyncKeyState(VK_LSHIFT) | GetAsyncKeyState(VK_RSHIFT)) & 0x8000) != 0;
-
-    if (just_pressed(VK_ESCAPE)) {
-        g_console_open = false;
-        return;
-    }
-    if (just_pressed(VK_RETURN)) {
-        std::string line = g_con_input;
-        g_con_input.clear();
-        execute_console_command(line, inv, player, ped, world);
-        return;
-    }
-    // Support BOTH Backspace AND Delete so users whose MFGUnlocker binds Backspace can delete cleanly!
-    if (just_pressed(VK_BACK) || just_pressed(VK_DELETE)) {
-        if (!g_con_input.empty()) g_con_input.pop_back();
-        return;
-    }
-    // History via PageUp/PageDown (and Up/Down) without triggering GTA phone!
-    if ((just_pressed(VK_PRIOR) || just_pressed(VK_UP)) && !g_con_history.empty()) {
-        if (g_con_hist_idx < 0) g_con_hist_idx = static_cast<int>(g_con_history.size()) - 1;
-        else if (g_con_hist_idx > 0) g_con_hist_idx--;
-        g_con_input = g_con_history[g_con_hist_idx];
-        return;
-    }
-    if ((just_pressed(VK_NEXT) || just_pressed(VK_DOWN)) && !g_con_history.empty()) {
-        if (g_con_hist_idx >= 0 && g_con_hist_idx + 1 < static_cast<int>(g_con_history.size())) {
-            g_con_hist_idx++;
-            g_con_input = g_con_history[g_con_hist_idx];
-        } else {
-            g_con_hist_idx = -1;
-            g_con_input.clear();
-        }
-        return;
-    }
-    if (just_pressed(VK_TAB) && !g_con_input.empty()) {
-        static const char* kCmds[] = {
-            "sv_cheats ", "sv_gravity ", "host_timescale ", "noclip", "god", "notarget",
-            "impulse 101", "cl_showpos ", "fov ", "sensitivity ", "viewmodel_fov ",
-            "sv_airaccelerate ", "sv_accelerate ", "sv_friction ", "sv_maxvelocity ",
-            "hl2_normspeed ", "hl2_sprintspeed ", "kill", "clear", "help"
-        };
-        for (const char* c : kCmds) {
-            if (std::strncmp(c, g_con_input.c_str(), g_con_input.size()) == 0) {
-                g_con_input = c;
-                break;
-            }
-        }
-        return;
-    }
-
-    // Mouse click support on [X] close button and [Submit] button inside Console window!
-    if (just_pressed(VK_LBUTTON)) {
-        HWND hwnd = get_own_game_hwnd();
-        if (hwnd) {
-            POINT pt{};
-            RECT cr{};
-            if (GetCursorPos(&pt) && ScreenToClient(hwnd, &pt) && GetClientRect(hwnd, &cr) && cr.right > 320 && cr.bottom > 200) {
-                float W = static_cast<float>(cr.right);
-                float cw = std::min(720.0f, W * 0.56f);
-                float ch = 390.0f;
-                float cx0 = (W - cw) * 0.5f;
-                float cy0 = 42.0f;
-                float mx = static_cast<float>(pt.x);
-                float my = static_cast<float>(pt.y);
-                // Top-right [X] close button
-                if (mx >= cx0 + cw - 30.0f && mx <= cx0 + cw - 2.0f && my >= cy0 + 2.0f && my <= cy0 + 26.0f) {
-                    g_console_open = false;
-                    return;
-                }
-                // Bottom-right [Submit] button
-                float lx = cx0 + 10.0f, lw = cw - 20.0f, iy = cy0 + ch - 38.0f, iw = lw - 86.0f;
-                if (mx >= lx + iw + 6.0f && mx <= lx + lw && my >= iy && my <= iy + 28.0f) {
-                    std::string line = g_con_input;
-                    g_con_input.clear();
-                    execute_console_command(line, inv, player, ped, world);
-                    return;
-                }
-            }
-        }
-    }
-
-    if (g_con_input.size() >= 84) return;
-
-    for (int vk = 'A'; vk <= 'Z'; ++vk) {
-        if (just_pressed(vk)) g_con_input.push_back(static_cast<char>(vk - 'A' + 'a'));
-    }
-    for (int vk = '0'; vk <= '9'; ++vk) {
-        if (just_pressed(vk)) g_con_input.push_back(static_cast<char>(vk));
-    }
-    for (int vk = VK_NUMPAD0; vk <= VK_NUMPAD9; ++vk) {
-        if (just_pressed(vk)) g_con_input.push_back(static_cast<char>('0' + (vk - VK_NUMPAD0)));
-    }
-    if (just_pressed(VK_SPACE)) g_con_input.push_back(' ');
-    if (just_pressed(VK_OEM_PERIOD) || just_pressed(VK_DECIMAL)) g_con_input.push_back('.');
-    if (just_pressed(VK_OEM_MINUS)) {
-        // Smart underscore: Shift+- always types '_'; also typing '-' right after a letter inside a cvar types '_'!
-        bool after_letter = !g_con_input.empty() && g_con_input.back() >= 'a' && g_con_input.back() <= 'z';
-        g_con_input.push_back((shift || after_letter) ? '_' : '-');
-    }
-}
 
 // Moving-platform / car-surfing ground entity tracker (exact Source m_hGroundEntity physics!)
 vise::NativeHandle g_ground_ent{};
@@ -981,7 +601,6 @@ static void release_gravgun_entity(vise::game::NativeInvoker inv, vise::NativeHa
 
 static void destroy_fp_cam(vise::game::Camera& cam) {
     g_crossbow_zoomed = false;
-    g_fp_rot_init = false;
     if (g_fp_cam != 0) {
         cam.render_script_cams(false, false, 0);
         cam.destroy_cam(g_fp_cam, false);
@@ -1541,7 +1160,7 @@ static void handle_secondary_fire(
                 g_held_orig_pitch    = orig_rot.x;
                 g_held_orig_roll     = orig_rot.y;
                 g_held_cur_yaw       = orig_rot.z;
-                g_held_rel_yaw       = orig_rot.z - g_fp_yaw;
+                g_held_rel_yaw       = orig_rot.z - cam.cam_rot_rad().z;
                 g_held_smooth_target = ent.coords();
                 g_held_have_smooth   = true;
                 ent.set_has_gravity(false);
@@ -1921,21 +1540,8 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
     HWND game_hwnd = get_own_game_hwnd();
     const bool fg = (game_hwnd != nullptr && GetForegroundWindow() == game_hwnd);
 
-    // Tilde (~) key: Authentic Half-Life 2 Developer Console!
-    bool tilde = fg && key_down(VK_OEM_3);
-    if (tilde && !g_prev_tilde && g_hl2_active) {
-        con_init_once();
-        g_console_open = !g_console_open;
-        std::memset(g_prev_vk, 0, sizeof(g_prev_vk));
-    }
-    g_prev_tilde = tilde;
-
-    if (g_console_open && fg && g_hl2_active) {
-        poll_console_typing(inv, player, ped, world);
-    }
-
-    // Hotkey toggles (paused while typing in HL2 console)
-    bool f3 = fg && !g_console_open && key_down(VK_F3);
+    // Hotkey toggles
+    bool f3 = fg && key_down(VK_F3);
     if (f3 && !g_prev_f3) {
         g_hl2_active = !g_hl2_active;
         if (!g_hl2_active) {
@@ -1950,7 +1556,7 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
     }
     g_prev_f3 = f3;
 
-    bool f2 = fg && !g_console_open && key_down(VK_F2);
+    bool f2 = fg && key_down(VK_F2);
     if (f2 && !g_prev_f2 && g_hl2_active) {
         int next_mode = (static_cast<int>(g_move.params.mode) + 1) % static_cast<int>(g6hl2::MoveMode::Count);
         g_move.params.set_mode(static_cast<g6hl2::MoveMode>(next_mode));
@@ -1966,7 +1572,7 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
     g_prev_f2 = f2;
 
     // N key: Authentic Half-Life 2 NOCLIP toggle (preserves full 3D momentum on exit!)
-    bool nkey = fg && !g_console_open && key_down('N');
+    bool nkey = fg && key_down('N');
     if (nkey && !g_prev_n && g_hl2_active && ped.valid() && ped.exists()) {
         g_noclip = !g_noclip;
         push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_NOCLIP, 0);
@@ -1993,7 +1599,7 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
     g_prev_n = nkey;
 
     // G key: Toggle Blue Super Gravity Gun (higher lifting capacity & throw strength!)
-    bool gkey = fg && !g_console_open && key_down('G');
+    bool gkey = fg && key_down('G');
     if (gkey && !g_prev_g && g_hl2_active) {
         g_super_gravgun = !g_super_gravgun;
         if (g_held_entity.valid()) release_gravgun_entity(inv, ped.handle(), false, {});
@@ -2006,7 +1612,7 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
     g_prev_g = gkey;
 
     // F key: allow GTA VI door opening / vehicle entry smoothly without teleporting ped back!
-    bool fkey = fg && !g_console_open && key_down('F');
+    bool fkey = fg && key_down('F');
     if (fkey && !g_prev_fkey && g_hl2_active && !g_noclip) {
         g_door_interact_t = 0.70f;
     }
@@ -2042,10 +1648,6 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
 
     const bool ped_valid  = ped.valid() && ped.exists();
     const bool is_paused  = clock.is_paused() || menu_open != 0 || anim.is_cutscene_playing();
-    // Auto-close HL2 console if pause menu / cutscene opens (so it NEVER gets stuck over the menu!)
-    if (is_paused || !fg) {
-        g_console_open = false;
-    }
     const bool in_vehicle   = ped_valid && inv.call<bool>(vise::natives::PED::IS_PED_IN_ANY_VEHICLE, ped.handle(), false);
     const bool entering_veh = ped_valid && inv.call<bool>(vise::natives::PED::IS_PED_GETTING_INTO_A_VEHICLE, ped.handle());
     const bool door_busy    = entering_veh || (g_door_interact_t > 0.0f);
@@ -2093,29 +1695,9 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
             0xD0842EDFu, // next weapon
             0xF78D7337u  // prev weapon
         };
-        if (!door_busy || g_console_open) {
+        if (!door_busy) {
             for (uint32_t h : kBlockedControls) {
                 (void)inv.invoke_void(vise::natives::PAD::DISABLE_CONTROL_ACTION, int32_t{0}, h, false);
-            }
-            if (g_console_open) {
-                // Also block GTA VI phone, D-pad UI, and pause/cancel keys while typing in HL2 console!
-                static constexpr uint32_t kConsoleExtraBlock[] = {
-                    0x670B9F46u, // INPUT_PHONE
-                    0x6319DB71u, // INPUT_FRONTEND_UP / DpadUp (Jason's phone!)
-                    0x05CA7C52u, // INPUT_FRONTEND_DOWN
-                    0xA65EBAB4u, // INPUT_FRONTEND_LEFT
-                    0xDEB34313u, // INPUT_FRONTEND_RIGHT
-                    0x156F7119u, // INPUT_FRONTEND_CANCEL (Backspace / B)
-                    0xC7B5340Au, // INPUT_FRONTEND_ACCEPT
-                    0xD82E0BD2u, // INPUT_FRONTEND_PAUSE
-                    0x4A903C11u, // INPUT_FRONTEND_PAUSE_ALTERNATE
-                    0xCEFD9220u, // INPUT_ENTER (F)
-                    0x760A9C6Fu, // INPUT_INTERACT_OPTION1
-                    0xE3BF959Bu  // INPUT_INTERACT_OPTION2
-                };
-                for (uint32_t h : kConsoleExtraBlock) {
-                    (void)inv.invoke_void(vise::natives::PAD::DISABLE_CONTROL_ACTION, int32_t{0}, h, false);
-                }
             }
         } else {
             // While opening a door / entering vehicle on F, still block GTA weapon wheel/draw so GTA gun HUD never pops up!
@@ -2148,36 +1730,10 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
         ped.set_can_ragdoll(false);
         g_ped_hidden_by_us = true;
 
-        // 3. 100% Rock-Solid 1:1 Raw-Mouse HL2 First-Person Camera (ZERO Jason idle bob, ZERO sway, roll=0!)
-        //    Consumes raw WM_INPUT mouse_dx/mouse_dy from hl2-bridge.exe so Jason's head animation NEVER touches the camera!
-        int32_t raw_dx = 0, raw_dy = 0;
-        if (g_shm) {
-            raw_dx = InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_shm->mouse_dx), 0);
-            raw_dy = InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_shm->mouse_dy), 0);
-        }
-        const bool bridge_alive = (g_shm != nullptr) && ((g_shm->bridge_flags & G6HL2_BRIDGE_FLAG_ALIVE) != 0);
-        if (!g_fp_rot_init) {
-            vise::Vec3 init_rot = cam.cam_rot_rad();
-            g_fp_pitch = std::clamp(init_rot.x, -1.48f, 1.48f);
-            g_fp_yaw   = init_rot.z;
-            g_fp_rot_init = true;
-        }
-        if (bridge_alive) {
-            if (!g_console_open && !door_busy) {
-                const float zoom_scale = g_crossbow_zoomed ? 0.30f : 1.0f;
-                const float rad_per_count = 0.000383972f * g_mouse_sens * zoom_scale; // Source m_yaw 0.022 deg/count!
-                g_fp_yaw   -= static_cast<float>(raw_dx) * rad_per_count;
-                g_fp_pitch  = std::clamp(g_fp_pitch - static_cast<float>(raw_dy) * rad_per_count, -1.48f, 1.48f);
-                while (g_fp_yaw >  3.14159265f) g_fp_yaw -= 6.2831853f;
-                while (g_fp_yaw < -3.14159265f) g_fp_yaw += 6.2831853f;
-            }
-        } else {
-            vise::Vec3 fallback_rot = cam.cam_rot_rad();
-            g_fp_pitch = std::clamp(fallback_rot.x, -1.48f, 1.48f);
-            g_fp_yaw   = fallback_rot.z;
-        }
-
-        vise::Vec3 cam_rot{g_fp_pitch, 0.0f, g_fp_yaw};
+        // 3. Exact 1:1 WASD-aligned HL2 First-Person Camera (uses GTA VI gameplay cam pitch/yaw directly with roll=0!)
+        //    Works natively without needing VODKA F7 (turning F7 OFF eliminates Jason's idle head-bob completely!)
+        vise::Vec3 cam_rot = cam.cam_rot_rad();
+        cam_rot.y = 0.0f; // Force zero roll (no side-to-side tilt!)
         vise::Vec3 cam_fwd = vise::game::rot_rad_to_forward(cam_rot);
         vise::Vec3 world_up{0.0f, 0.0f, 1.0f};
         vise::Vec3 cam_right = vec_norm({cam_fwd.y * world_up.z - cam_fwd.z * world_up.y,
@@ -2209,6 +1765,7 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
                 cam.set_fov(g_fp_cam, g_crossbow_zoomed ? 20.0f : g_hl2_fov);
             }
             (void)inv.invoke_void(vise::natives::CAMERA::STOP_GAMEPLAY_CAM_SHAKING, true);
+            cam.set_shake_amplitude(0.0f);
         } else {
             destroy_fp_cam(cam);
             cam_pos = cam.coords();
@@ -2290,31 +1847,27 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
                 draw_world_point_light(inv, muzzle_world, 255, 148, 30, rng, glow);
             }
         }
-        if (!g_console_open) {
-            for (int b = 0; b < kBucketCount; ++b) {
-                bool kd = key_down('1' + b);
-                if (kd && !g_prev_bkt[b]) {
-                    open_hl2_bucket_menu(b);
-                }
-                g_prev_bkt[b] = kd;
+        for (int b = 0; b < kBucketCount; ++b) {
+            bool kd = key_down('1' + b);
+            if (kd && !g_prev_bkt[b]) {
+                open_hl2_bucket_menu(b);
             }
-            if (g_shm) {
-                int32_t wnow = g_shm->wheel_steps;
-                int32_t wdiff = wnow - g_last_wheel;
-                g_last_wheel = wnow;
-                if (wdiff != 0) {
-                    scroll_hl2_weapon_menu(wdiff);
-                }
-            }
-            bool pgup = key_down(VK_PRIOR), pgdn = key_down(VK_NEXT);
-            bool lbr  = key_down(VK_OEM_4), rbr  = key_down(VK_OEM_6);
-            if ((pgup && !g_prev_pgup) || (lbr && !g_prev_lbr)) scroll_hl2_weapon_menu(1);
-            if ((pgdn && !g_prev_pgdn) || (rbr && !g_prev_rbr)) scroll_hl2_weapon_menu(-1);
-            g_prev_pgup = pgup; g_prev_pgdn = pgdn;
-            g_prev_lbr  = lbr;  g_prev_rbr  = rbr;
-        } else if (g_shm) {
-            g_last_wheel = g_shm->wheel_steps;
+            g_prev_bkt[b] = kd;
         }
+        if (g_shm) {
+            int32_t wnow = g_shm->wheel_steps;
+            int32_t wdiff = wnow - g_last_wheel;
+            g_last_wheel = wnow;
+            if (wdiff != 0) {
+                scroll_hl2_weapon_menu(wdiff);
+            }
+        }
+        bool pgup = key_down(VK_PRIOR), pgdn = key_down(VK_NEXT);
+        bool lbr  = key_down(VK_OEM_4), rbr  = key_down(VK_OEM_6);
+        if ((pgup && !g_prev_pgup) || (lbr && !g_prev_lbr)) scroll_hl2_weapon_menu(1);
+        if ((pgdn && !g_prev_pgdn) || (rbr && !g_prev_rbr)) scroll_hl2_weapon_menu(-1);
+        g_prev_pgup = pgup; g_prev_pgdn = pgdn;
+        g_prev_lbr  = lbr;  g_prev_rbr  = rbr;
 
         // Check if player is skimming across water at high speed while holding Space (100% entry-speed preservation!)
         bool water_skimming = false;
@@ -2345,12 +1898,12 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
             g_water_entry_speed_hu = 0.0f;
         }
 
-        // 5. Authentic Half-Life 2 NOCLIP OR Source SDK 2013 Kinematic Movement (frozen cleanly while console is open!)
+        // 5. Authentic Half-Life 2 NOCLIP OR Source SDK 2013 Kinematic Movement
         if (g_noclip) {
-            float fm = g_console_open ? 0.0f : ((key_down('W') ? 1.0f : 0.0f) - (key_down('S') ? 1.0f : 0.0f));
-            float sm = g_console_open ? 0.0f : ((key_down('D') ? 1.0f : 0.0f) - (key_down('A') ? 1.0f : 0.0f));
-            float um = g_console_open ? 0.0f : ((key_down(VK_SPACE) ? 1.0f : 0.0f) - (key_down(VK_CONTROL) ? 1.0f : 0.0f));
-            float fly_spd = (!g_console_open && key_down(VK_LSHIFT)) ? 45.0f : ((!g_console_open && key_down(VK_MENU)) ? 6.0f : 16.0f);
+            float fm = (key_down('W') ? 1.0f : 0.0f) - (key_down('S') ? 1.0f : 0.0f);
+            float sm = (key_down('D') ? 1.0f : 0.0f) - (key_down('A') ? 1.0f : 0.0f);
+            float um = (key_down(VK_SPACE) ? 1.0f : 0.0f) - (key_down(VK_CONTROL) ? 1.0f : 0.0f);
+            float fly_spd = key_down(VK_LSHIFT) ? 45.0f : (key_down(VK_MENU) ? 6.0f : 16.0f);
 
             vise::Vec3 wish = vec_add(vec_add(vec_scale(cam_fwd, fm), vec_scale(cam_right, sm)), {0.0f, 0.0f, um});
             if (vec_len(wish) > 1e-4f) wish = vec_scale(vec_norm(wish), fly_spd);
@@ -2383,7 +1936,7 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
             }
         } else if ((!swimming || water_skimming) && !climbing && !door_busy) {
             vise::Vec3 cur_pos = ped.coords();
-            bool space = !g_console_open && key_down(VK_SPACE);
+            bool space = key_down(VK_SPACE);
 
             // Moving-platform / Car-Surfing carry BEFORE stepping Source movement:
             // If standing on a moving vehicle or dynamic prop, carry player by its exact frame displacement!
@@ -2407,16 +1960,13 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
             }
 
             g6hl2::SourceMoveInput mi{};
-            if (!g_console_open) {
-                mi.forward_move = (key_down('W') ? 1.0f : 0.0f) - (key_down('S') ? 1.0f : 0.0f);
-                mi.side_move    = (key_down('D') ? 1.0f : 0.0f) - (key_down('A') ? 1.0f : 0.0f);
-                mi.jump_held    = space;
-                mi.jump_pressed = space && !g_prev_space;
-                // Disable sprint completely in HL1 WON (constant 320 u/s, no sprint button!); use LShift strictly in HL2!
-                mi.sprint_held  = (g_move.params.mode != g6hl2::MoveMode::HL1Won) && key_down(VK_LSHIFT);
-                mi.duck_held    = key_down(VK_CONTROL);
-                mi.walk_held    = key_down(VK_MENU);
-            }
+            mi.forward_move = (key_down('W') ? 1.0f : 0.0f) - (key_down('S') ? 1.0f : 0.0f);
+            mi.side_move    = (key_down('D') ? 1.0f : 0.0f) - (key_down('A') ? 1.0f : 0.0f);
+            mi.jump_held    = space;
+            mi.jump_pressed = space && !g_prev_space;
+            mi.sprint_held  = (g_move.params.mode != g6hl2::MoveMode::HL1Won) && key_down(VK_LSHIFT);
+            mi.duck_held    = key_down(VK_CONTROL);
+            mi.walk_held    = key_down(VK_MENU);
             mi.view_forward = {cam_fwd.x, cam_fwd.y, 0.0f};
             mi.view_right   = {cam_right.x, cam_right.y, 0.0f};
             g_prev_space    = space;
@@ -2659,11 +2209,11 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
             }
         }
 
-        // 8. E-Key (+use) Thrown Grenade Pickup / Drop / Throw + Weapon Firing Inputs (paused while console open!)
-        bool lmb  = !g_console_open && key_down(VK_LBUTTON);
-        bool rmb  = !g_console_open && key_down(VK_RBUTTON);
-        bool rkey = !g_console_open && key_down('R');
-        bool ekey = !g_console_open && key_down('E');
+        // 8. E-Key (+use) Thrown Grenade Pickup / Drop / Throw + Weapon Firing Inputs
+        bool lmb  = key_down(VK_LBUTTON);
+        bool rmb  = key_down(VK_RBUTTON);
+        bool rkey = key_down('R');
+        bool ekey = key_down('E');
 
         Projectile* held_gren = nullptr;
         Projectile* near_gren = nullptr;
@@ -2866,23 +2416,6 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
             }
         }
     }
-    hs.console_open = g_console_open && g_hl2_active && fg;
-    hs.showpos      = g_cl_showpos;
-    if (ped_valid) {
-        auto pp = ped.coords();
-        auto cr = cam.cam_rot_rad();
-        hs.pos_x = pp.x; hs.pos_y = pp.y; hs.pos_z = pp.z;
-        hs.ang_pitch = cr.x * 57.29578f;
-        hs.ang_yaw   = cr.z * 57.29578f;
-    }
-    hs.con_line_count = 0;
-    if (hs.console_open) {
-        int start = std::max(0, static_cast<int>(g_con_log.size()) - 16);
-        for (int i = start; i < static_cast<int>(g_con_log.size()) && hs.con_line_count < 16; ++i) {
-            std::snprintf(hs.con_lines[hs.con_line_count++], 96, "%s", g_con_log[i].c_str());
-        }
-        std::snprintf(hs.con_input, sizeof(hs.con_input), "%s", g_con_input.c_str());
-    }
     g_hud_idx.store(next_idx, std::memory_order_release);
 }
 
@@ -2911,8 +2444,8 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* draw) {
     const float H = draw->viewport_height;
     if (W < 320.0f || H < 200.0f) return;
 
-    // Classic soft HL2 amber-gold matching reference screenshot (#F2C747)
-    const float goldR = 0.95f, goldG = 0.78f, goldB = 0.28f;
+    // Classic HL2 soft sand-gold matching reference screenshot UPS 1304 (#D4C072 -> 0.88, 0.78, 0.44)
+    const float goldR = 0.88f, goldG = 0.78f, goldB = 0.44f;
 
     // Brief mode toast (only when toggling Noclip / F2 / F3)
     if (hs.banner_timer > 0.0f) {
@@ -3026,100 +2559,22 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* draw) {
         draw->draw_line(draw->ctx, cx + 9.0f, cy + 9.0f, cx + 4.0f, cy + 4.0f, 1.0f, 0.92f, 0.62f, a, 2.0f);
     }
 
-    // 4. Clean Bottom-Center UPS Speed Counter matching reference HL2 HUD (no dark box, soft amber-gold!)
-    const float num_px = std::max(30.0f, H * 0.048f);
-    const float lbl_px = std::max(12.0f, H * 0.014f);
-    const float base_y = H - (H * 0.072f);
-    const float cx = W * 0.50f;
+    // 4. Exact UPS Speed Box matching reference screenshot (soft rounded dark-grey box + sand-gold UPS & thin digits!)
+    const float sh = std::max(52.0f, H * 0.068f);
+    const float sw = std::max(175.0f, sh * 3.15f);
+    const float sx = W * 0.50f - sw * 0.50f;
+    const float sy = H - sh - (H * 0.026f);
+    draw->draw_rect(draw->ctx, sx, sy, sw, sh, 0.14f, 0.17f, 0.19f, 0.44f, 9.0f);
+
+    const float lbl_px = std::max(12.0f, sh * 0.21f);
+    const float num_px = std::max(34.0f, sh * 0.72f);
+    draw_hl2_text(draw, sx + sw * 0.08f, sy + sh * 0.58f, "UPS", lbl_px,
+                  VISE_TEXT_WEIGHT_BOLD, goldR, goldG, goldB, 0.94f, VISE_TEXT_ALIGN_LEFT);
 
     char vel_num[16];
     std::snprintf(vel_num, sizeof(vel_num), "%.0f", hs.speed_hu);
-
-    // Subtle drop-shadow + clean warm HL2 gold text (exact layout: "UPS  319" bottom-center!)
-    draw_hl2_text(draw, cx - num_px * 1.15f + 1.0f, base_y + num_px * 0.54f + 1.0f, "UPS", lbl_px,
-                  VISE_TEXT_WEIGHT_SEMIBOLD, 0.0f, 0.0f, 0.0f, 0.45f, VISE_TEXT_ALIGN_RIGHT);
-    draw_hl2_text(draw, cx - num_px * 1.15f, base_y + num_px * 0.54f, "UPS", lbl_px,
-                  VISE_TEXT_WEIGHT_SEMIBOLD, goldR, goldG, goldB, 0.88f, VISE_TEXT_ALIGN_RIGHT);
-
-    draw_hl2_text(draw, cx + num_px * 0.15f + 1.5f, base_y + 1.5f, vel_num, num_px,
-                  VISE_TEXT_WEIGHT_REGULAR, 0.0f, 0.0f, 0.0f, 0.48f, VISE_TEXT_ALIGN_CENTER);
-    draw_hl2_text(draw, cx + num_px * 0.15f, base_y, vel_num, num_px,
-                  VISE_TEXT_WEIGHT_REGULAR, goldR, goldG, goldB, 0.94f, VISE_TEXT_ALIGN_CENTER);
-
-    // 5. Classic HL2 cl_showpos 1 readout (top-right corner)
-    if (hs.showpos) {
-        char p1[64], p2[64], p3[64];
-        std::snprintf(p1, sizeof(p1), "pos: %.2f %.2f %.2f", hs.pos_x, hs.pos_y, hs.pos_z);
-        std::snprintf(p2, sizeof(p2), "ang: %.2f %.2f 0.00", hs.ang_pitch, hs.ang_yaw);
-        std::snprintf(p3, sizeof(p3), "vel: %.2f", hs.speed_hu);
-        draw_hl2_text(draw, W - 18.0f, 18.0f, "name: Gordon", 14.0f, VISE_TEXT_WEIGHT_SEMIBOLD, 1.0f, 1.0f, 1.0f, 0.92f, VISE_TEXT_ALIGN_RIGHT);
-        draw_hl2_text(draw, W - 18.0f, 36.0f, p1, 14.0f, VISE_TEXT_WEIGHT_REGULAR, 1.0f, 1.0f, 1.0f, 0.92f, VISE_TEXT_ALIGN_RIGHT);
-        draw_hl2_text(draw, W - 18.0f, 54.0f, p2, 14.0f, VISE_TEXT_WEIGHT_REGULAR, 1.0f, 1.0f, 1.0f, 0.92f, VISE_TEXT_ALIGN_RIGHT);
-        draw_hl2_text(draw, W - 18.0f, 72.0f, p3, 14.0f, VISE_TEXT_WEIGHT_REGULAR, 1.0f, 1.0f, 1.0f, 0.92f, VISE_TEXT_ALIGN_RIGHT);
-    }
-
-    // 6. Authentic Valve Source VGUI Half-Life 2 Developer Console (~ key; clickable [X] & [Submit]!)
-    if (hs.console_open) {
-        const float cw = std::min(720.0f, W * 0.56f);
-        const float ch = 390.0f;
-        const float cx0 = (W - cw) * 0.5f;
-        const float cy0 = 42.0f;
-
-        // Authentic Valve Source olive-slate VGUI body (#4C5844 outer, #3E4637 panel, #282E22 recessed log)
-        draw->draw_rect(draw->ctx, cx0, cy0, cw, ch, 0.29f, 0.33f, 0.26f, 0.94f, 2.0f);
-        if (draw->draw_rect_outline) {
-            draw->draw_rect_outline(draw->ctx, cx0, cy0, cw, ch, 0.58f, 0.62f, 0.55f, 0.90f, 2.0f, 1.5f);
-        }
-        // Title bar + clickable [X] close button
-        draw->draw_rect(draw->ctx, cx0 + 2.0f, cy0 + 2.0f, cw - 4.0f, 24.0f, 0.23f, 0.27f, 0.21f, 0.96f, 1.0f);
-        draw_hl2_text(draw, cx0 + 10.0f, cy0 + 5.0f, "Console", 13.5f, VISE_TEXT_WEIGHT_BOLD, 0.92f, 0.94f, 0.88f, 0.98f, VISE_TEXT_ALIGN_LEFT);
-
-        // Clickable [X] button (top right)
-        draw->draw_rect(draw->ctx, cx0 + cw - 26.0f, cy0 + 4.0f, 20.0f, 18.0f, 0.34f, 0.38f, 0.31f, 0.96f, 1.0f);
-        if (draw->draw_rect_outline) {
-            draw->draw_rect_outline(draw->ctx, cx0 + cw - 26.0f, cy0 + 4.0f, 20.0f, 18.0f, 0.62f, 0.66f, 0.58f, 0.85f, 1.0f, 1.0f);
-        }
-        draw_hl2_text(draw, cx0 + cw - 16.0f, cy0 + 5.0f, "X", 12.5f, VISE_TEXT_WEIGHT_BOLD, 0.94f, 0.94f, 0.90f, 0.98f, VISE_TEXT_ALIGN_CENTER);
-
-        // Recessed log box + VGUI scrollbar track on right
-        const float lx = cx0 + 10.0f, ly = cy0 + 34.0f, lw = cw - 20.0f, lh = ch - 82.0f;
-        draw->draw_rect(draw->ctx, lx, ly, lw - 16.0f, lh, 0.14f, 0.16f, 0.13f, 0.96f, 1.0f);
-        if (draw->draw_rect_outline) {
-            draw->draw_rect_outline(draw->ctx, lx, ly, lw - 16.0f, lh, 0.10f, 0.11f, 0.09f, 0.95f, 1.0f, 1.0f);
-        }
-        // VGUI scrollbar track & thumb
-        draw->draw_rect(draw->ctx, lx + lw - 14.0f, ly, 14.0f, lh, 0.22f, 0.25f, 0.20f, 0.95f, 1.0f);
-        draw->draw_rect(draw->ctx, lx + lw - 13.0f, ly + lh - 46.0f, 12.0f, 44.0f, 0.38f, 0.42f, 0.35f, 0.96f, 1.0f);
-
-        for (int i = 0; i < hs.con_line_count; ++i) {
-            const char* ln = hs.con_lines[i];
-            float r = 0.85f, g = 0.87f, b = 0.82f;
-            if (ln[0] == ']') { r = 0.95f; g = 0.82f; b = 0.38f; }
-            else if (std::strncmp(ln, "Can't", 5) == 0 || std::strncmp(ln, "Unknown", 7) == 0) { r = 0.96f; g = 0.45f; b = 0.38f; }
-            draw_hl2_text(draw, lx + 8.0f, ly + 6.0f + static_cast<float>(i) * 18.5f, ln, 13.5f,
-                          VISE_TEXT_WEIGHT_REGULAR, r, g, b, 0.96f, VISE_TEXT_ALIGN_LEFT);
-        }
-
-        // Recessed input field + classic bevelled [Submit] button
-        const float iy = cy0 + ch - 38.0f;
-        const float iw = lw - 86.0f;
-        draw->draw_rect(draw->ctx, lx, iy, iw, 28.0f, 0.14f, 0.16f, 0.13f, 0.98f, 1.0f);
-        if (draw->draw_rect_outline) {
-            draw->draw_rect_outline(draw->ctx, lx, iy, iw, 28.0f, 0.46f, 0.50f, 0.43f, 0.90f, 1.0f, 1.0f);
-        }
-        bool blink = (std::fmod(g_hud_time, 0.8f) < 0.45f);
-        char inp_disp[112];
-        std::snprintf(inp_disp, sizeof(inp_disp), "] %s%s", hs.con_input, blink ? "_" : "");
-        draw_hl2_text(draw, lx + 8.0f, iy + 6.0f, inp_disp, 14.0f, VISE_TEXT_WEIGHT_REGULAR,
-                      0.96f, 0.96f, 0.92f, 0.98f, VISE_TEXT_ALIGN_LEFT);
-
-        draw->draw_rect(draw->ctx, lx + iw + 8.0f, iy, 78.0f, 28.0f, 0.34f, 0.38f, 0.31f, 0.96f, 1.0f);
-        if (draw->draw_rect_outline) {
-            draw->draw_rect_outline(draw->ctx, lx + iw + 8.0f, iy, 78.0f, 28.0f, 0.60f, 0.64f, 0.56f, 0.88f, 1.0f, 1.0f);
-        }
-        draw_hl2_text(draw, lx + iw + 47.0f, iy + 6.0f, "Submit", 13.5f, VISE_TEXT_WEIGHT_SEMIBOLD,
-                      0.92f, 0.94f, 0.88f, 0.98f, VISE_TEXT_ALIGN_CENTER);
-    }
+    draw_hl2_text(draw, sx + sw - sw * 0.08f, sy + sh * 0.14f, vel_num, num_px,
+                  VISE_TEXT_WEIGHT_REGULAR, goldR, goldG, goldB, 0.96f, VISE_TEXT_ALIGN_RIGHT);
 }
 
 } // namespace
@@ -3130,7 +2585,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         return st;
     if (g_host)
         return VISE_ERR_ALREADY_REGISTERED;
-    if (const auto st = vise::fill_info(info, "GTA6-HL2-Mashup", "2.2.1", "qb9c");
+    if (const auto st = vise::fill_info(info, "GTA6-HL2-Mashup", "2.3.0", "qb9c");
         st != VISE_OK)
         return st;
 
@@ -3145,7 +2600,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         (void)host->register_hud(host->ctx, on_hud, nullptr, &g_hud_handle);
     }
 
-    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v2.2.1 initialized");
+    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v2.3.0 initialized");
     return VISE_OK;
 }
 
@@ -3174,6 +2629,6 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
         CloseHandle(g_shm_handle);
         g_shm_handle = nullptr;
     }
-    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v2.2.1 shutdown cleanly");
+    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v2.3.0 shutdown cleanly");
     g_host = vise::Host(nullptr);
 }

@@ -198,19 +198,19 @@ float4 PSMain(VSOut i) : SV_TARGET {
     float opAvg = (op0 * 2.0 + evalOpaqueAlpha(c1) + evalOpaqueAlpha(c2) + evalOpaqueAlpha(c3) + evalOpaqueAlpha(c4)) / 6.0;
     float opA   = smoothstep(0.08, 0.90, opAvg);
 
-    // Region masks: distinguish genuine HL2 HUD regions from weapon sprites/muzzle flashes
+    // Region masks: cover ALL HL2 HUD zones cleanly (bottom-left HEALTH/SUIT, bottom-right AMMO, top menu, center crosshair)
     bool inCrosshair  = (abs(uv.x - 0.5) < 0.055 && abs(uv.y - 0.5) < 0.065);
     bool inTopMenu    = (uv.y < 0.26);
-    bool inBottomHud  = (uv.y > 0.865 && (uv.x < 0.26 || uv.x > 0.72));
+    bool inBottomHud  = (uv.y > 0.83 && (uv.x < 0.30 || uv.x > 0.68));
     bool inHudRegion  = (inCrosshair || inTopMenu || inBottomHud);
 
-    // Subtle HUD box backing (slightly stronger behind HEALTH/AMMO so it's readable anywhere)
+    // Subtle soft rounded HUD box backing (matches reference UPS 1304 box!)
     float maxRG  = max(c0.r, c0.g);
     float rawBox = saturate((0.96 - c0.b) / 0.96) * (1.0 - opA);
-    float boxA   = (inBottomHud || inTopMenu) ? (rawBox * 0.22) : 0.0;
-    float hudA   = saturate(maxRG * 1.18) * (1.0 - opA);
+    float boxA   = (inBottomHud || inTopMenu) ? (rawBox * 0.38) : 0.0;
+    float hudA   = saturate(maxRG * 1.25) * (1.0 - opA);
 
-    // Clean opaque weapon color with neutral blue/green despill (keeps weapons bright & clear!)
+    // Clean opaque weapon color with ZERO blue/green/pink-magenta chroma spill!
     float3 wCol = c0;
     if (opA > 0.01 && opA < 0.98) {
         float w0 = evalOpaqueAlpha(c0) + 0.001;
@@ -222,50 +222,61 @@ float4 PSMain(VSOut i) : SV_TARGET {
     }
     bool isCyanCore = (wCol.g > wCol.r * 1.14 && wCol.g > 0.14 && is_super_grav > 0.5);
     float wMaxRG = max(wCol.r, wCol.g);
-    if (!isCyanCore && wCol.b > wMaxRG) {
-        wCol.b = min(wCol.b, wMaxRG * 0.92);
-    }
-    float rgDiff = wCol.g - max(wCol.r, wCol.b);
-    if (!isCyanCore && rgDiff > 0.02 && wCol.g < 0.45 && opA < 0.95) {
-        wCol.g -= rgDiff * 0.75;
+    if (!isCyanCore) {
+        // CRITICAL FIX: Additive orange/yellow HL2 muzzle flash on #0000FF produces PINK/MAGENTA (R>G & B>G) with opA=1!
+        // Strip the #0000FF background blue out of ANY pinkish/magenta pixel so flashes stay true HL2 golden-orange!
+        if (wCol.b > wCol.g && wCol.r > wCol.g) {
+            float pinkAmt = saturate((min(wCol.r, wCol.b) - wCol.g) * 3.5);
+            float hotWhite = smoothstep(0.86, 0.99, min(wCol.r, wCol.g));
+            float trueB = lerp(wCol.g * 0.92, lerp(wCol.g * 0.16, 0.72, hotWhite), pinkAmt);
+            wCol.b = min(wCol.b, trueB);
+        }
+        if (wCol.b > wMaxRG) {
+            wCol.b = min(wCol.b, wMaxRG * 0.90);
+        }
+        float rgDiff = wCol.g - max(wCol.r, wCol.b);
+        if (rgDiff > 0.02 && wCol.g < 0.45 && opA < 0.95) {
+            wCol.g -= rgDiff * 0.75;
+        }
     }
 
-    // Apply real GTA VI world ambient lighting (clamped >= 0.75 so weapons never turn invisible/dark!)
-    bool selfLit = (wCol.r > wCol.b * 1.45 && wCol.r > 0.35) || isCyanCore;
-    float3 clampedAmb = max(float3(ambient_r, ambient_g, ambient_b), float3(0.76, 0.76, 0.78));
-    float3 worldLight = selfLit ? lerp(clampedAmb, float3(1.0, 1.0, 1.0), 0.78) : clampedAmb;
-    float3 flashAdd = float3(muzzle_r, muzzle_g, muzzle_b) * (muzzle_str * 0.38);
+    // Apply real GTA VI world ambient lighting (clamped >= 0.78 so weapons stay crisp & bright!)
+    bool selfLit = (wCol.r > wCol.b * 1.40 && wCol.r > 0.32) || isCyanCore;
+    float3 clampedAmb = max(float3(ambient_r, ambient_g, ambient_b), float3(0.78, 0.78, 0.80));
+    float3 worldLight = selfLit ? lerp(clampedAmb, float3(1.0, 1.0, 1.0), 0.82) : clampedAmb;
+    float3 flashAdd = float3(muzzle_r, muzzle_g, muzzle_b) * (muzzle_str * 0.30);
     wCol = wCol * worldLight + wCol * flashAdd;
 
-    bool isHudGlyph = inHudRegion && (c0.r > 0.10 && c0.r >= c0.g * 0.92);
+    // Classic HL2 soft sand-gold matching reference screenshot UPS 1304 (#D4C072 -> 0.88, 0.78, 0.44)!
+    bool isHudGlyph = inHudRegion && (maxRG > 0.08) && (c0.r >= c0.g * 0.75);
     bool isCyanSprite = (is_super_grav > 0.5 && c0.g > c0.r * 1.12 && c0.g > 0.12);
 
     float3 pmWeapon = saturate(wCol) * opA;
     float3 pmRgb;
     float  finalA;
-    if (opA >= 0.90 && !inCrosshair) {
+    if (isHudGlyph && (opA < 0.85 || inCrosshair || inBottomHud || inTopMenu)) {
+        // Pure clean HL2 gold text on ALL HUD boxes (HEALTH, SUIT, AMMO, top menu, crosshair) -> ZERO grey/pink tint!
+        float lum = saturate(maxRG * 1.18);
+        float3 refGold = float3(0.88, 0.78, 0.44) * lum;
+        float redWarn = saturate((c0.r - c0.g * 2.2) * 2.5);
+        float3 hudCol = lerp(refGold, float3(0.95, 0.24, 0.14) * lum, redWarn);
+        float gA = saturate(max(hudA, lum * 0.95));
+        pmRgb  = hudCol * gA;
+        finalA = max(gA, boxA);
+    } else if (opA >= 0.90) {
         pmRgb  = pmWeapon;
         finalA = opA;
-    } else if (isHudGlyph) {
-        float lum = saturate(max(c0.r, c0.g) * 1.12);
-        float3 refGold = float3(0.95, 0.78, 0.28) * lum;
-        float redWarn = saturate((c0.r - c0.g * 2.2) * 2.5);
-        float3 hudCol = lerp(refGold, float3(0.95, 0.22, 0.12) * lum, redWarn);
-        pmRgb  = lerp(hudCol * hudA, pmWeapon, opA);
-        finalA = max(hudA, max(opA, boxA));
     } else if (isCyanSprite) {
-        // Blue Citadel Super Gravity Gun electric cyan glow & claw arcs (zero pink!)
         float3 cyanCol = float3(c0.r * 0.65, c0.g * 1.08, saturate(c0.g * 1.32));
         pmRgb  = lerp(cyanCol * hudA, pmWeapon, opA);
         finalA = max(opA, hudA);
     } else if (maxRG < 0.06 && boxA > 0.01) {
-        pmRgb  = float3(0.0, 0.0, 0.0);
+        pmRgb  = float3(0.12, 0.14, 0.16) * boxA;
         finalA = boxA;
     } else {
-        // EXACT additive muzzle-flash & Gravity Gun glow recovery on blue #0000FF backdrop!
-        // Removes the background B=1.0 so additive orange/gold HL2 sprites NEVER turn pink/magenta!
+        // Semi-transparent additive muzzle flash outer halo -> pure golden-orange, ZERO pink/magenta!
         float hotWhite = smoothstep(0.84, 0.99, min(c0.r, c0.g));
-        float trueB = lerp(min(c0.r, c0.g) * 0.20, 0.70, hotWhite);
+        float trueB = lerp(min(c0.r, c0.g) * 0.16, 0.68, hotWhite);
         float3 spriteCol = float3(c0.r, c0.g, trueB);
         float spA = saturate(maxRG * 1.15) * (1.0 - opA);
         pmRgb  = lerp(spriteCol * spA, pmWeapon, opA);
