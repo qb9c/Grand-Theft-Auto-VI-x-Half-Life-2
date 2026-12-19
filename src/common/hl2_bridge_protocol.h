@@ -9,10 +9,11 @@ extern "C" {
 // Shared Memory & Control Protocol between GTA VI VISE plugin (host) and hl2-bridge.exe (guest)
 // All structs are little-endian x64, fixed-size, pointer-free.
 
-#define G6HL2_CONTROL_SHM_NAME L"Local\\GTA6HL2_Control_v1"
+#define G6HL2_CONTROL_SHM_NAME L"Local\\GTA6HL2_Control_v2"
 #define G6HL2_CONTROL_MAGIC    0x484C3243u /* "HL2C" */
-#define G6HL2_PROTOCOL_VERSION 1u
+#define G6HL2_PROTOCOL_VERSION 2u
 #define G6HL2_CMD_RING_CAP     64u
+#define G6HL2_MAX_OVERLAY_PROJS 8u
 
 // All 11 Half-Life 2 weapons
 typedef enum g6hl2_weapon_id {
@@ -64,7 +65,11 @@ typedef enum g6hl2_surface_id {
     G6HL2_SURF_WATER     = 8, // puddles, shallow water (slosh)
     G6HL2_SURF_CHAINLINK = 9,  // chainlink metal fences / gates
     G6HL2_SURF_SIGN      = 10, // street signs / hollow metal poles
-    G6HL2_SURF_FLESH     = 11  // NPC / flesh impacts
+    G6HL2_SURF_FLESH     = 11, // NPC / flesh impacts
+    G6HL2_SURF_GLASS     = 12, // windows, car glass, glass cases
+    G6HL2_SURF_PLASTIC   = 13, // plastic, fibreglass, rubber
+    G6HL2_SURF_CARDBOARD = 14, // cardboard, paper, carpet, cloth
+    G6HL2_SURF_ROCK      = 15  // rock, stone, brick, cobblestone
 } g6hl2_surface_id_t;
 
 typedef enum g6hl2_sfx_id {
@@ -85,8 +90,28 @@ typedef enum g6hl2_sfx_id {
     G6HL2_SFX_AR2_DISSOLVE  = 15, // Combine ball NPC disintegration sound
     G6HL2_SFX_GRAV_HEAVY    = 16, // arg1 = 1 (car) / 2 (super-heavy plane/truck)
     G6HL2_SFX_GRAV_PUNT     = 17, // arg1 = 0 (light) / 1 (heavy)
-    G6HL2_SFX_GRAV_DROP     = 18
+    G6HL2_SFX_GRAV_DROP     = 18,
+    G6HL2_SFX_USE_OK        = 19, // HL2Player.Use (common/wpn_select.wav)
+    G6HL2_SFX_USE_DENY      = 20, // HL2Player.UseDeny (common/wpn_denyselect.wav)
+    G6HL2_SFX_RPG_LAUNCH    = 21, // RPG rocketfire1 + rocket1 engine loop
+    G6HL2_SFX_RPG_EXPLODE   = 22, // stopsound + HL2 explode3..5
+    G6HL2_SFX_GREN_BOUNCE   = 23, // metal_grenade_impact_soft1..3
+    G6HL2_SFX_GREN_TICK     = 24, // weapons/grenade/tick1.wav
+    G6HL2_SFX_EXPLODE       = 25, // HL2 explode3..5
+    G6HL2_SFX_AR2_BOUNCE    = 26, // energy_bounce1..2
+    G6HL2_SFX_AR2_EXPLODE   = 27  // energy_sing_explosion2
 } g6hl2_sfx_id_t;
+
+typedef struct g6hl2_overlay_proj {
+    uint32_t kind;   // 1 = FragGrenade, 2 = Ar2EnergyBall, 3 = RpgRocket
+    float    x;      // normalized [0..1] screen X
+    float    y;      // normalized [0..1] screen Y
+    float    tx;     // motion trail tail screen X
+    float    ty;     // motion trail tail screen Y
+    float    dist;   // distance from camera (meters)
+    float    life;   // age in seconds
+    float    extra;  // Frag: fuse_frac [0..1]; AR2: bounce count; RPG: 0
+} g6hl2_overlay_proj_t;
 
 typedef struct g6hl2_cmd_entry {
     uint32_t seq;
@@ -163,7 +188,9 @@ typedef struct g6hl2_control_shm {
     volatile int32_t wheel_steps;      // cumulative mouse wheel notches (+up, -down) while vodka focused
     volatile int32_t mouse_dx;         // cumulative 1:1 Raw Mouse X delta (zero-bob HL2 FP camera!)
     volatile int32_t mouse_dy;         // cumulative 1:1 Raw Mouse Y delta
-    uint32_t reserved[5];
+    uint32_t overlay_proj_count;
+    g6hl2_overlay_proj_t overlay_projs[G6HL2_MAX_OVERLAY_PROJS];
+    uint32_t reserved[4];
 } g6hl2_control_shm_t;
 
 #ifdef __cplusplus

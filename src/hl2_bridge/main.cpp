@@ -104,11 +104,19 @@ struct alignas(16) OverlayCB {
 
     float is_gravgun;
     float is_super_grav;
-    float pad0;
+    float is_bugbait;
+    float proj_count;
+
+    float aspect;
     float pad1;
+    float pad2;
+    float pad3;
+
+    float proj_pos[G6HL2_MAX_OVERLAY_PROJS * 4];  // (x, y, tx, ty)
+    float proj_info[G6HL2_MAX_OVERLAY_PROJS * 4]; // (kind, dist, life, extra)
 };
 
-static const char* kShaderSrc = R"HLSL(
+static const char* kShaderSrcA = R"HLSL(
 cbuffer OverlayCB : register(b0) {
     float sway_x;
     float sway_y;
@@ -137,8 +145,16 @@ cbuffer OverlayCB : register(b0) {
 
     float is_gravgun;
     float is_super_grav;
-    float pad0;
+    float is_bugbait;
+    float proj_count;
+
+    float aspect;
     float pad1;
+    float pad2;
+    float pad3;
+
+    float4 proj_pos[8];
+    float4 proj_info[8];
 };
 
 struct VSOut {
@@ -160,10 +176,167 @@ SamplerState g_samp : register(s0);
 float evalOpaqueAlpha(float3 c) {
     float maxRG = max(c.r, c.g);
     float blueExcess = c.b - maxRG;
-    // Balanced matte keeps weapons 100% solid & visible with zero blue/green fringe
-    return 1.0 - smoothstep(0.14, 0.34, blueExcess);
+    // Crisp matte keeps weapons 100% solid with zero blue/green fringe
+    return 1.0 - smoothstep(0.11, 0.30, blueExcess);
 }
 
+float segDist(float2 p, float2 a, float2 b, out float tOut) {
+    float2 ba = b - a;
+    float denom = max(dot(ba, ba), 1e-6);
+    float t = saturate(dot(p - a, ba) / denom);
+    tOut = t;
+    return length(p - (a + ba * t));
+}
+
+float4 evalFragGrenade(float2 uv, float asp, float4 p4, float4 info) {
+    float2 center = p4.xy;
+    float2 tail   = p4.zw;
+    float  dist   = max(info.y, 0.55);
+    float  life   = info.z;
+    float  fuse   = saturate(info.w);
+    float  R      = clamp(0.056 / dist, 0.0055, 0.060);
+
+    float4 res = float4(0.0, 0.0, 0.0, 0.0);
+
+    // Subtle glowing red HL2 grenade flight trail
+    float2 aP = uv * float2(asp, 1.0);
+    float2 aC = center * float2(asp, 1.0);
+    float2 aT = tail * float2(asp, 1.0);
+    float tailLen = length(aC - aT);
+    if (tailLen > 0.002) {
+        float tSeg = 0.0;
+        float dSeg = segDist(aP, aT, aC, tSeg);
+        float trailW = R * lerp(0.14, 0.38, tSeg);
+        float tr = exp(-pow(dSeg / max(trailW, 0.0008), 2.0)) * tSeg * 0.52;
+        res.rgb += float3(1.0, 0.14, 0.08) * tr;
+        res.a    = max(res.a, tr * 0.65);
+    }
+
+    float2 dRaw = (aP - aC) / R;
+    if (dot(dRaw, dRaw) > 6.25) return res;
+
+    // Gentle tumble while flying, angled rest on ground
+    float ang = (tailLen > 0.0025) ? (life * 5.2) : 0.32;
+    float ca = cos(ang), sa = sin(ang);
+    float2 p = float2(dRaw.x * ca - dRaw.y * sa, dRaw.x * sa + dRaw.y * ca);
+
+    // 1. Main cylindrical HL2 MK3A2 Combine frag body (3D cylindrical shading)
+    float bodyW = 0.44;
+    float bodyH = 0.74;
+    float2 qBody = abs(p) - float2(bodyW - 0.12, bodyH - 0.14);
+    float dBody = length(max(qBody, 0.0)) + min(max(qBody.x, qBody.y), 0.0) - 0.12;
+    float mBody = 1.0 - smoothstep(-0.04, 0.04, dBody);
+
+    // 2. Top fuse neck & metallic striker cap
+    float2 pCap = p - float2(0.0, -0.86);
+    float2 qCap = abs(pCap) - float2(0.20, 0.16);
+    float dCap = length(max(qCap, 0.0)) + min(max(qCap.x, qCap.y), 0.0) - 0.04;
+    float mCap = 1.0 - smoothstep(-0.04, 0.04, dCap);
+
+    // 3. Curved metallic safety spoon/lever along side
+    float2 pLev = p - float2(0.47, -0.26);
+    float2 qLev = abs(pLev) - float2(0.065, 0.52);
+    float dLev = length(max(qLev, 0.0)) + min(max(qLev.x, qLev.y), 0.0) - 0.025;
+    float mLev = (1.0 - smoothstep(-0.035, 0.035, dLev)) * (1.0 - mBody);
+
+    float nx = clamp(p.x / max(bodyW, 0.01), -1.0, 1.0);
+    float nz = sqrt(max(0.02, 1.0 - nx * nx));
+    float ny = clamp(p.y / max(bodyH, 0.01), -1.0, 1.0) * 0.25;
+    float3 N = normalize(float3(nx, ny, nz));
+    float3 L = normalize(float3(-0.48, -0.55, 0.68));
+    float diff = saturate(dot(N, L)) * 0.78 + 0.26;
+    float spec = pow(saturate(dot(normalize(L + float3(0.0, 0.0, 1.0)), N)), 24.0) * 0.42;
+
+    // Combine olive-gunmetal canister with ribbed grip grooves & silver mid collar
+    float3 baseMetal = float3(0.22, 0.26, 0.24);
+    float ribBand = smoothstep(0.10, 0.05, abs(abs(p.y) - 0.30));
+    float midBand = smoothstep(0.09, 0.04, abs(p.y));
+    baseMetal = lerp(baseMetal, float3(0.11, 0.13, 0.13), ribBand * 0.75);
+    baseMetal = lerp(baseMetal, float3(0.46, 0.49, 0.48), midBand * 0.65);
+    float3 bodyCol = baseMetal * diff + float3(0.75, 0.80, 0.78) * spec;
+
+    float3 capCol = float3(0.50, 0.53, 0.55) * (diff * 0.95 + 0.12) + float3(0.85, 0.88, 0.90) * spec;
+    float3 levCol = float3(0.42, 0.45, 0.47) * (0.65 + 0.35 * nz);
+
+    float solidA = saturate(max(max(mBody, mCap), mLev));
+    float3 solidCol = bodyCol * mBody + capCol * mCap * (1.0 - mBody) + levCol * mLev;
+    solidCol *= max(float3(ambient_r, ambient_g, ambient_b), float3(0.65, 0.65, 0.68));
+
+    // Composite solid canister over trail
+    res.rgb = lerp(res.rgb, solidCol, solidA);
+    res.a   = max(res.a, solidA);
+
+    // 4. Iconic HL2 pulsing red LED beacon on top of fuse cap (blinks faster near detonation!)
+    float blinkFreq = lerp(3.4, 11.5, fuse * fuse);
+    float blinkWave = 0.25 + 0.75 * smoothstep(-0.15, 0.55, sin(life * blinkFreq * 6.2831853));
+    float2 ledP = p - float2(0.0, -0.94);
+    float rLed = length(ledP);
+    float ledCore = exp(-rLed * rLed * 26.0) * (0.55 + 0.75 * blinkWave);
+    float ledHalo = exp(-rLed * rLed * 2.8) * (0.28 + 0.62 * blinkWave);
+    float3 ledRgb = float3(1.0, 0.16, 0.08) * ledHalo + float3(1.0, 0.78, 0.68) * ledCore;
+    res.rgb = saturate(res.rgb + ledRgb);
+    res.a   = saturate(max(res.a, saturate(ledHalo * 0.85 + ledCore)));
+    return res;
+}
+
+float4 evalAr2Ball(float2 uv, float asp, float4 p4, float4 info) {
+    float2 center = p4.xy;
+    float2 tail   = p4.zw;
+    float  dist   = max(info.y, 0.70);
+    float  life   = info.z;
+    float  R      = clamp(0.155 / dist, 0.014, 0.145);
+
+    float4 res = float4(0.0, 0.0, 0.0, 0.0);
+    float2 aP = uv * float2(asp, 1.0);
+    float2 aC = center * float2(asp, 1.0);
+    float2 aT = tail * float2(asp, 1.0);
+
+    // Swirling luminous golden-white plasma wake behind ball
+    if (length(aC - aT) > 0.002) {
+        float tSeg = 0.0;
+        float dSeg = segDist(aP, aT, aC, tSeg);
+        float trW = R * lerp(0.16, 0.48, tSeg);
+        float tr = exp(-pow(dSeg / max(trW, 0.001), 2.0)) * tSeg * 0.55;
+        res.rgb += float3(1.0, 0.88, 0.52) * tr;
+        res.a    = max(res.a, tr * 0.65);
+    }
+
+    float2 p = (aP - aC) / R;
+    float r2 = dot(p, p);
+    if (r2 > 4.0) return res;
+    float r   = sqrt(r2);
+    float ang = atan2(p.y, p.x);
+
+    // Turbulent swirling HL2 Combine plasma shell (organic vortex, never flat boxes!)
+    float swirl1 = sin(ang * 3.0 + life * 11.5 - r * 7.5);
+    float swirl2 = cos(ang * 5.0 - life * 16.0 + r * 10.0);
+    float turb   = 0.5 + 0.5 * (swirl1 * 0.55 + swirl2 * 0.45);
+
+    // Blinding incandescent core + sharp HL2 Fresnel plasma sphere rim + soft golden outer corona
+    float hotCore   = exp(-r2 * 10.5);
+    float innerOrb  = (1.0 - smoothstep(0.32, 0.66, r)) * (0.72 + 0.38 * turb);
+    float shellRim  = exp(-pow((r - (0.56 + 0.05 * swirl1)) / 0.11, 2.0)) * (0.65 + 0.55 * turb);
+    float outerHalo = exp(-r2 * 2.1) * (0.48 + 0.16 * sin(life * 22.0));
+
+    // Organic crackling curved electric filaments around the Combine sphere
+    float arcWave = abs(sin(ang * 4.0 + life * 14.0 + sin(r * 9.0 - life * 19.0) * 1.4));
+    float arcMask = pow(1.0 - arcWave, 9.0) * smoothstep(0.28, 0.55, r) * (1.0 - smoothstep(0.70, 1.32, r));
+    float arcWave2 = abs(cos(ang * 6.0 - life * 19.0 + cos(r * 11.0 + life * 15.0) * 1.3));
+    float arcMask2 = pow(1.0 - arcWave2, 11.0) * smoothstep(0.35, 0.62, r) * (1.0 - smoothstep(0.80, 1.42, r));
+    float arcs = saturate(arcMask + arcMask2) * 0.95;
+
+    float3 col = float3(1.00, 0.72, 0.24) * outerHalo
+               + float3(1.00, 0.92, 0.62) * (innerOrb * 0.90 + shellRim * 0.85)
+               + float3(1.00, 1.00, 0.95) * (hotCore * 1.25 + arcs * 0.95);
+    float a = saturate(outerHalo * 0.62 + innerOrb * 0.92 + shellRim * 0.82 + hotCore + arcs * 0.85);
+
+    res.rgb = saturate(res.rgb + col);
+    res.a   = saturate(max(res.a, a));
+    return res;
+}
+)HLSL";
+
+static const char* kShaderSrcB = R"HLSL(
 float4 PSMain(VSOut i) : SV_TARGET {
     if (visible < 0.5) {
         return float4(0.0, 0.0, 0.0, 0.0);
@@ -172,7 +345,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
     // Authentic Crossbow sniper scope overlay when zoomed
     if (zoomed > 0.5) {
         float2 d = i.uv - float2(0.5, 0.5);
-        float2 da = float2(d.x * 1.7778, d.y);
+        float2 da = float2(d.x * aspect, d.y);
         float r = length(da);
         float lineH = step(abs(d.y), 0.0012) * step(0.02, r);
         float lineV = step(abs(d.x), 0.0009) * step(0.02, r);
@@ -196,7 +369,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
 
     float op0   = evalOpaqueAlpha(c0);
     float opAvg = (op0 * 2.0 + evalOpaqueAlpha(c1) + evalOpaqueAlpha(c2) + evalOpaqueAlpha(c3) + evalOpaqueAlpha(c4)) / 6.0;
-    float opA   = smoothstep(0.08, 0.90, opAvg);
+    float opA   = smoothstep(0.10, 0.90, opAvg);
     float maxRG = max(c0.r, c0.g);
 
     bool inCrosshair = (abs(uv.x - 0.5) < 0.055 && abs(uv.y - 0.5) < 0.065);
@@ -208,9 +381,9 @@ float4 PSMain(VSOut i) : SV_TARGET {
     float boxA   = (inBottomHud || inTopMenu) ? (rawBox * 0.55) : 0.0;
     float hudA   = saturate(maxRG * 1.38) * (1.0 - opA);
 
-    // Clean opaque weapon color with neutral blue/green/magenta despill (hands NEVER clipped!)
+    // Clean opaque weapon color with neutral blue/green/magenta despill (zero green halo on weapon edges!)
     float3 wCol = c0;
-    if (opA > 0.01 && opA < 0.98) {
+    if (opA > 0.01 && opA < 0.99) {
         float w0 = evalOpaqueAlpha(c0) + 0.001;
         float w1 = evalOpaqueAlpha(c1);
         float w2 = evalOpaqueAlpha(c2);
@@ -229,61 +402,102 @@ float4 PSMain(VSOut i) : SV_TARGET {
             wCol.b = min(wCol.b, trueB);
         }
         if (wCol.b > wMaxRG) {
-            wCol.b = min(wCol.b, wMaxRG * 0.90);
+            wCol.b = min(wCol.b, wMaxRG * 0.92);
         }
-        float rgDiff = wCol.g - max(wCol.r, wCol.b);
-        if (rgDiff > 0.02 && wCol.g < 0.45 && opA < 0.95) {
-            wCol.g -= rgDiff * 0.75;
+        // Eliminate any green chroma-key fringe around weapons/barrels (preserve green only on Bugbait!)
+        if (is_bugbait < 0.5) {
+            float maxRB = max(wCol.r, wCol.b);
+            float gExcess = wCol.g - maxRB;
+            if (gExcess > 0.006) {
+                float edgeStr = lerp(0.95, 0.60, smoothstep(0.45, 0.98, opA));
+                wCol.g -= gExcess * edgeStr;
+            }
         }
     }
 
     bool selfLit = (wCol.r > wCol.b * 1.40 && wCol.r > 0.32) || isCyanCore;
     float3 clampedAmb = max(float3(ambient_r, ambient_g, ambient_b), float3(0.78, 0.78, 0.80));
     float3 worldLight = selfLit ? lerp(clampedAmb, float3(1.0, 1.0, 1.0), 0.82) : clampedAmb;
-    float3 flashAdd = float3(muzzle_r, muzzle_g, muzzle_b) * (muzzle_str * 0.30);
+    float3 flashAdd = float3(muzzle_r, muzzle_g, muzzle_b) * (muzzle_str * 0.24);
     wCol = wCol * worldLight + wCol * flashAdd;
 
     bool isHudGlyph   = inHudRegion && (maxRG > 0.08) && (c0.r >= c0.g * 0.75);
-    bool isCyanSprite = (is_super_grav > 0.5 && c0.g > c0.r * 1.12 && c0.g > 0.12);
+    bool isCyanSprite = (is_super_grav > 0.5 && c0.g > c0.r * 1.10 && c0.g > 0.10);
+
+    // Real HL2 muzzle flashes & Orange Gravity Gun prong arcs are distinctly warm (R > G) or blazing hot core!
+    // Neutral grey Pistol/.357 gunsmoke & weapon AA edges have R ~= G -> NEVER tinted yellow-green!
+    float rgRatio     = (c0.g > 0.002) ? (c0.r / c0.g) : 2.0;
+    bool  isHotCore   = (min(c0.r, c0.g) > 0.54);
+    bool  isWarmFlash = (c0.r > 0.15 && rgRatio > 1.16) || isHotCore;
+    bool  isGravArc   = (is_gravgun > 0.5) && ((c0.r > 0.08 && rgRatio > 1.10) || isHotCore);
+    bool  isWarmSprite = (isWarmFlash || isGravArc);
 
     float3 pmWeapon = saturate(wCol) * opA;
     float3 pmRgb;
     float  finalA;
-    // Exact Valve ClientScheme.res (source-sdk-2013) bright HL2 gold: RGB(255, 220, 0) -> (1.00, 0.863, 0.00)!
     if (opA >= 0.85 && !inCrosshair) {
         pmRgb  = pmWeapon;
         finalA = opA;
     } else if (isHudGlyph) {
-        float lum = saturate(maxRG * 1.85);
-        float3 valveGold = float3(1.00, 0.863, 0.00) * lum;
+        float lum = saturate(maxRG * 1.50);
+        float3 valveGold = float3(0.93, 0.77, 0.26) * lum;
         float redWarn = saturate((c0.r - c0.g * 2.2) * 2.5);
-        float3 hudCol = lerp(valveGold, float3(1.00, 0.12, 0.05) * lum, redWarn);
-        float gA = saturate(max(hudA * 1.25, lum));
+        float3 hudCol = lerp(valveGold, float3(1.00, 0.14, 0.06) * lum, redWarn);
+        float gA = saturate(max(hudA * 1.20, lum));
         pmRgb  = lerp(hudCol * gA, pmWeapon, opA);
         finalA = max(max(gA, opA), boxA);
     } else if (isCyanSprite) {
-        float3 cyanCol = float3(c0.r * 0.65, c0.g * 1.08, saturate(c0.g * 1.32));
-        float spA = saturate(maxRG * 1.18) * (1.0 - opA);
-        pmRgb  = lerp(cyanCol * spA, pmWeapon, opA);
+        // Additive cyan sprites (Super Gravity Gun prong arcs & core)
+        float arcBoost = (is_gravgun > 0.5) ? 1.40 : 1.08;
+        float3 cyanCol = float3(c0.r * 0.65, c0.g * 1.12, saturate(c0.g * 1.38)) * arcBoost;
+        float spA = saturate(maxRG * 1.45) * (1.0 - opA);
+        pmRgb  = lerp(cyanCol, pmWeapon, opA);
         finalA = max(opA, spA);
     } else if (maxRG < 0.06 && boxA > 0.01) {
         pmRgb  = float3(0.14, 0.17, 0.19) * boxA;
         finalA = boxA;
-    } else {
+    } else if (isWarmSprite) {
+        // Authentic orange/gold Gravity Gun prong arcs & fiery muzzle flashes (zero greenish-yellow smoke!)
         float hotWhite = smoothstep(0.84, 0.99, min(c0.r, c0.g));
-        float trueB = lerp(min(c0.r, c0.g) * 0.16, 0.68, hotWhite);
-        float3 spriteCol = float3(c0.r, c0.g, trueB);
-        float spA = saturate(maxRG * 1.15) * (1.0 - opA);
-        pmRgb  = lerp(spriteCol * spA, pmWeapon, opA);
+        float cleanG   = lerp(min(c0.g, c0.r * 0.86), c0.g, hotWhite);
+        float trueB    = lerp(min(c0.r, cleanG) * 0.16, 0.72, hotWhite);
+        float arcBoost = (is_gravgun > 0.5) ? 1.42 : 1.06;
+        float3 spriteCol = float3(c0.r, cleanG, trueB) * arcBoost;
+        float spA = saturate(max(c0.r, cleanG) * 1.45) * (1.0 - opA);
+        pmRgb  = lerp(spriteCol, pmWeapon, opA);
         finalA = max(opA, spA);
+    } else {
+        // Weapon AA edge pixels stay cleanly neutral; semi-transparent grey gunsmoke over #0000FF is keyed out!
+        pmRgb  = pmWeapon;
+        finalA = opA;
     }
 
     float4 outCol = float4(saturate(pmRgb), saturate(finalA));
 
+    // Composite 3D-shaded HL2 Frag Grenades & AR2 Combine Energy Balls BEHIND viewmodel hands & HUD!
+    int pCnt = (int)(proj_count + 0.5);
+    [loop]
+    for (int pi = 0; pi < 8; ++pi) {
+        if (pi >= pCnt) break;
+        float kind = proj_info[pi].x;
+        float4 pCol = float4(0.0, 0.0, 0.0, 0.0);
+        if (kind > 0.5 && kind < 1.5) {
+            pCol = evalFragGrenade(uv, aspect, proj_pos[pi], proj_info[pi]);
+        } else if (kind > 1.5 && kind < 2.5) {
+            pCol = evalAr2Ball(uv, aspect, proj_pos[pi], proj_info[pi]);
+        }
+        if (pCol.a > 0.002) {
+            // Draw behind solid viewmodel arms (1 - outCol.a) so gun naturally occludes projectiles!
+            float invFront = 1.0 - outCol.a;
+            outCol.rgb = saturate(outCol.rgb + pCol.rgb * pCol.a * invFront);
+            outCol.a   = saturate(outCol.a + pCol.a * invFront);
+        }
+    }
+
     // Subtle authentic Gravity Gun core glow right around the muzzle prongs (never floods the screen!)
     if (is_gravgun > 0.5) {
         float2 muzzle = float2(0.625, 0.715);
-        float2 md = (i.uv - muzzle) * float2(1.7778, 1.0);
+        float2 md = (i.uv - muzzle) * float2(aspect, 1.0);
         float mr = length(md);
         float pulse = 0.86 + 0.14 * sin(time_sec * 16.0);
         float baseGlow = (0.14 + grav_hold * 0.24 + grav_flash * 0.32) * pulse;
@@ -596,9 +810,10 @@ static bool launch_hl2(BridgeState& st) {
     Sleep(450);
 
     // Grant HEV Suit + ALL 11 weapons + 100% ORIGINAL HL2 HUD, QuickInfo crosshair & weapon menu!
+    // Use buddha (never god!) so ent_fire player sethealth <N> updates the live HL2 HEALTH HUD smoothly!
     send_hl2_cfg_cmd(st,
         "sv_cheats 1\n"
-        "god\n"
+        "buddha\n"
         "notarget\n"
         "sv_infinite_ammo 1\n"
         "cl_autowepswitch 0\n"
@@ -759,15 +974,17 @@ public:
         // Cuts overlay GPU/DWM load from ~500 Present/s down to <=60 Present/s -> higher GTA VI FPS & silky mouse!
         const bool vis_now = (cb.visible > 0.5f);
         const bool zoom_now = (cb.zoomed > 0.5f);
-        const bool dynamic_fx = vis_now && (cb.laser_on > 0.5f || cb.muzzle_str > 0.02f || cb.grav_flash > 0.02f);
+        const bool dynamic_fx = vis_now && (cb.laser_on > 0.5f || cb.muzzle_str > 0.02f || cb.grav_flash > 0.02f || cb.proj_count > 0.5f || last_proj_had_);
         if (!got_new_frame && !dynamic_fx && vis_now == last_vis_ && zoom_now == last_zoom_) {
             return has_capture_;
         }
         last_vis_ = vis_now;
         last_zoom_ = zoom_now;
+        last_proj_had_ = (cb.proj_count > 0.5f);
 
         cb.inv_w = (cap_w_ > 0) ? (1.0f / static_cast<float>(cap_w_)) : (1.0f / 1280.0f);
         cb.inv_h = (cap_h_ > 0) ? (1.0f / static_cast<float>(cap_h_)) : (1.0f / 720.0f);
+        cb.aspect = (height_ > 0) ? (static_cast<float>(width_) / static_cast<float>(height_)) : 1.7778f;
 
         const float clear_col[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         ctx_->OMSetRenderTargets(1, rtv_.GetAddressOf(), nullptr);
@@ -808,13 +1025,14 @@ private:
     }
 
     bool create_pipeline() {
+        std::string shader_src = std::string(kShaderSrcA) + kShaderSrcB;
         ComPtr<ID3DBlob> vsb, psb, err;
-        if (FAILED(D3DCompile(kShaderSrc, std::strlen(kShaderSrc), nullptr, nullptr, nullptr,
+        if (FAILED(D3DCompile(shader_src.c_str(), shader_src.size(), nullptr, nullptr, nullptr,
                               "VSMain", "vs_5_0", 0, 0, &vsb, &err))) {
             if (err) std::fprintf(stderr, "VS error: %s\n", (const char*)err->GetBufferPointer());
             return false;
         }
-        if (FAILED(D3DCompile(kShaderSrc, std::strlen(kShaderSrc), nullptr, nullptr, nullptr,
+        if (FAILED(D3DCompile(shader_src.c_str(), shader_src.size(), nullptr, nullptr, nullptr,
                               "PSMain", "ps_5_0", 0, 0, &psb, &err))) {
             if (err) std::fprintf(stderr, "PS error: %s\n", (const char*)err->GetBufferPointer());
             return false;
@@ -877,6 +1095,7 @@ private:
     bool has_capture_ = false;
     bool last_vis_ = false;
     bool last_zoom_ = false;
+    bool last_proj_had_ = false;
 
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> ctx_;
@@ -986,10 +1205,10 @@ static void process_host_commands(BridgeState& st) {
             break;
         case G6HL2_CMD_GRAVGUN_HOLD:
             if (e.arg0) {
-                // Keep claws firmly open while holding: spawn invisible hold prop right at eye level and hold +attack2
+                // Keep claws firmly open with original HL2 prong arcs: give ForceSpawn time to settle before +attack2 grab
                 batch += "setang 0 0 0\nent_fire g6_hold_prop Kill\nent_fire g6_hold_tmpl ForceSpawn\n";
-                schedule_hl2_cmd(st, 35, "ent_fire g6_hold_prop EnableMotion\n+attack2");
-                schedule_hl2_cmd(st, 120, "-attack2");
+                schedule_hl2_cmd(st, 55, "ent_fire g6_hold_prop EnableMotion\n+attack2");
+                schedule_hl2_cmd(st, 185, "-attack2");
                 if (e.arg1 == 2) {
                     batch += "playvol physics/metal/metal_box_strain1.wav 1.0\nplayvol weapons/physcannon/physcannon_tooheavy.wav 0.85\n";
                 } else if (e.arg1 == 1) {
@@ -1010,8 +1229,13 @@ static void process_host_commands(BridgeState& st) {
             }
             break;
         case G6HL2_CMD_GRAVGUN_DRYFIRE:
-            // Never press +attack2 on empty grab -> claws never falsely open!
-            batch += "ent_fire g6_hold_prop Kill\nplayvol weapons/physcannon/physcannon_dryfire.wav 0.75\n";
+            // Never press +attack2 on empty grab or invalid punt -> claws never falsely open!
+            batch += "ent_fire g6_hold_prop Kill\n";
+            if (e.arg1 >= 2) {
+                batch += "playvol weapons/physcannon/physcannon_tooheavy.wav 0.90\n";
+            } else {
+                batch += "playvol weapons/physcannon/physcannon_dryfire.wav 0.85\n";
+            }
             break;
         case G6HL2_CMD_HL2_SLOT:
             if (e.arg0 >= 1 && e.arg0 <= 6) {
@@ -1032,7 +1256,8 @@ static void process_host_commands(BridgeState& st) {
             break;
         case G6HL2_CMD_SYNC_HEALTH: {
             int hp = std::clamp(e.arg0, 1, 100);
-            batch += "ent_fire !player sethealth " + std::to_string(hp) + "\n";
+            // Target entity classname "player" (works reliably from exec cfg loops where !player can be null!)
+            batch += "ent_fire player sethealth " + std::to_string(hp) + "\n";
             break;
         }
         case G6HL2_CMD_SET_SUPER_GRAVGUN:
@@ -1045,31 +1270,36 @@ static void process_host_commands(BridgeState& st) {
             break;
         case G6HL2_CMD_PLAY_HL2_SFX: {
             static const char* kSurfNames[] = {
-                "concrete", "metal", "dirt", "grass", "sand", "wood", "tile", "gravel", "slosh", "chainlink", "metal", "concrete"
+                "concrete", "metal", "dirt", "grass", "sand", "wood", "tile", "gravel",
+                "slosh", "chainlink", "metal", "concrete", "glass", "tile", "dirt", "gravel"
             };
-            int sidx = std::clamp(e.arg1, 0, 11);
+            int sidx = std::clamp(e.arg1, 0, 15);
             const char* surf = kSurfNames[sidx];
 
             std::string wav;
-            float vol = 1.0f;
-            bool double_punch = false;
+            std::string extra_cmd;
             switch (e.arg0) {
             case G6HL2_SFX_FOOTSTEP_1:
             case G6HL2_SFX_FOOTSTEP_2:
             case G6HL2_SFX_FOOTSTEP_3:
             case G6HL2_SFX_FOOTSTEP_4: {
                 int v = (e.arg0 - G6HL2_SFX_FOOTSTEP_1) + 1; // 1..4
-                wav = std::string("player/footsteps/") + surf + std::to_string(v) + ".wav";
-                double_punch = true; // louder, crisp Source footsteps!
+                if (sidx == G6HL2_SURF_GLASS) {
+                    wav = "physics/glass/glass_sheet_step" + std::to_string(v) + ".wav";
+                } else {
+                    wav = std::string("player/footsteps/") + surf + std::to_string(v) + ".wav";
+                }
                 break;
             }
             case G6HL2_SFX_JUMP:
-                wav = std::string("player/footsteps/") + surf + "2.wav";
-                double_punch = true;
+                wav = (sidx == G6HL2_SURF_GLASS)
+                    ? "physics/glass/glass_sheet_step2.wav"
+                    : (std::string("player/footsteps/") + surf + "2.wav");
                 break;
             case G6HL2_SFX_LAND:
-                wav = std::string("player/footsteps/") + surf + "4.wav";
-                double_punch = true;
+                wav = (sidx == G6HL2_SURF_GLASS)
+                    ? "physics/glass/glass_sheet_step4.wav"
+                    : (std::string("player/footsteps/") + surf + "4.wav");
                 break;
             case G6HL2_SFX_FALL_PAIN:    wav = "player/pl_fallpain1.wav"; break;
             case G6HL2_SFX_SUIT_SPRINT:  wav = "player/suit_sprint.wav"; break;
@@ -1077,8 +1307,10 @@ static void process_host_commands(BridgeState& st) {
                 static int cb_var = 0;
                 int v = (++cb_var) & 3;
                 switch (sidx) {
+                case G6HL2_SURF_GLASS:
+                    wav = "physics/glass/glass_sheet_impact_hard" + std::to_string((v % 3) + 1) + ".wav";
+                    break;
                 case G6HL2_SURF_METAL: {
-                    // Deep car-body sheet metal clang instead of harsh crowbar_impact1!
                     static const char* kCarMetal[4] = {
                         "physics/metal/metal_sheet_impact_hard6.wav",
                         "physics/metal/metal_sheet_impact_hard7.wav",
@@ -1094,30 +1326,34 @@ static void process_host_commands(BridgeState& st) {
                     wav = "physics/surfaces/sand_impact_bullet" + std::to_string(v + 1) + ".wav";
                     break;
                 case G6HL2_SURF_CHAINLINK:
-                    // Authentic HL2 chainlink fence clang!
                     wav = "physics/metal/metal_chainlink_impact_hard" + std::to_string((v % 3) + 1) + ".wav";
                     break;
                 case G6HL2_SURF_SIGN:
-                    // Crisp hollow metal street sign / pole ring!
                     wav = (v & 1) ? "physics/metal/metal_sheet_impact_hard2.wav"
                                   : "physics/metal/metal_box_impact_hard1.wav";
                     break;
                 case G6HL2_SURF_FLESH:
-                    // Authentic HL2 crowbar hitting flesh/NPC!
                     wav = (v & 1) ? "weapons/crowbar/crowbar_impact1.wav"
                                   : "physics/flesh/flesh_impact_hard" + std::to_string((v % 3) + 1) + ".wav";
                     break;
                 case G6HL2_SURF_TILE:
-                    wav = "player/footsteps/tile" + std::to_string(v + 1) + ".wav";
+                    wav = "physics/surfaces/tile_impact_bullet" + std::to_string(v + 1) + ".wav";
                     break;
                 case G6HL2_SURF_WOOD:
                     wav = "physics/wood/wood_solid_impact_hard" + std::to_string((v % 3) + 1) + ".wav";
                     break;
+                case G6HL2_SURF_PLASTIC:
+                    wav = "physics/plastic/plastic_box_impact_hard" + std::to_string((v % 3) + 1) + ".wav";
+                    break;
+                case G6HL2_SURF_CARDBOARD:
+                    wav = "physics/cardboard/cardboard_box_impact_hard" + std::to_string((v % 5) + 1) + ".wav";
+                    break;
                 case G6HL2_SURF_WATER:
                     wav = "player/footsteps/slosh" + std::to_string(v + 1) + ".wav";
                     break;
+                case G6HL2_SURF_ROCK:
+                case G6HL2_SURF_GRAVEL:
                 default:
-                    // Crisp dry asphalt/concrete strike (NEVER heavy falling-brick concrete_impact_hard1!)
                     wav = "physics/concrete/concrete_impact_bullet" + std::to_string(v + 1) + ".wav";
                     break;
                 }
@@ -1127,6 +1363,9 @@ static void process_host_commands(BridgeState& st) {
                 static int bi_var = 0;
                 int v = (++bi_var) & 3;
                 switch (sidx) {
+                case G6HL2_SURF_GLASS:
+                    wav = "physics/glass/glass_impact_bullet" + std::to_string(v + 1) + ".wav";
+                    break;
                 case G6HL2_SURF_METAL:
                     wav = (v & 1) ? "physics/metal/metal_sheet_impact_bullet1.wav"
                                   : "physics/metal/metal_sheet_impact_bullet2.wav";
@@ -1146,14 +1385,22 @@ static void process_host_commands(BridgeState& st) {
                     wav = "physics/flesh/flesh_impact_bullet" + std::to_string((v % 5) + 1) + ".wav";
                     break;
                 case G6HL2_SURF_TILE:
-                    wav = "player/footsteps/tile" + std::to_string(v + 1) + ".wav";
+                    wav = "physics/surfaces/tile_impact_bullet" + std::to_string(v + 1) + ".wav";
                     break;
                 case G6HL2_SURF_WOOD:
                     wav = "physics/wood/wood_solid_impact_bullet" + std::to_string((v % 5) + 1) + ".wav";
                     break;
+                case G6HL2_SURF_PLASTIC:
+                    wav = "physics/plastic/plastic_box_impact_bullet" + std::to_string((v % 3) + 1) + ".wav";
+                    break;
+                case G6HL2_SURF_CARDBOARD:
+                    wav = "physics/cardboard/cardboard_box_impact_soft" + std::to_string((v % 4) + 1) + ".wav";
+                    break;
                 case G6HL2_SURF_WATER:
                     wav = "player/footsteps/slosh" + std::to_string(v + 1) + ".wav";
                     break;
+                case G6HL2_SURF_ROCK:
+                case G6HL2_SURF_GRAVEL:
                 default:
                     wav = "physics/concrete/concrete_impact_bullet" + std::to_string(v + 1) + ".wav";
                     break;
@@ -1168,11 +1415,46 @@ static void process_host_commands(BridgeState& st) {
             case G6HL2_SFX_NOCLIP:        wav = "buttons/blip1.wav"; break;
             case G6HL2_SFX_SUPER_CHARGE:  wav = "weapons/physcannon/physcannon_charge.wav"; break;
             case G6HL2_SFX_SUPER_ZAP:     wav = "weapons/physcannon/superphys_small_zap1.wav"; break;
+            case G6HL2_SFX_USE_OK:        wav = "common/wpn_select.wav"; break;
+            case G6HL2_SFX_USE_DENY:      wav = "common/wpn_denyselect.wav"; break;
+            case G6HL2_SFX_RPG_LAUNCH:
+                extra_cmd = "playvol weapons/rpg/rocketfire1.wav 0.95\nplayvol weapons/rpg/rocket1.wav 0.78\n";
+                break;
+            case G6HL2_SFX_RPG_EXPLODE: {
+                static int re_var = 0;
+                int v = 3 + ((++re_var) % 3); // explode3..5
+                extra_cmd = "stopsound\nplayvol weapons/explode" + std::to_string(v) + ".wav 1.0\n";
+                break;
+            }
+            case G6HL2_SFX_EXPLODE: {
+                static int ex_var = 0;
+                int v = 3 + ((++ex_var) % 3);
+                wav = "weapons/explode" + std::to_string(v) + ".wav";
+                break;
+            }
+            case G6HL2_SFX_GREN_BOUNCE: {
+                static int gb_var = 0;
+                int v = 1 + ((++gb_var) % 3);
+                wav = "physics/metal/metal_grenade_impact_soft" + std::to_string(v) + ".wav";
+                break;
+            }
+            case G6HL2_SFX_GREN_TICK:
+                wav = "weapons/grenade/tick1.wav";
+                break;
+            case G6HL2_SFX_AR2_BOUNCE: {
+                static int ab_var = 0;
+                int v = 1 + ((++ab_var) & 1);
+                wav = "weapons/physcannon/energy_bounce" + std::to_string(v) + ".wav";
+                break;
+            }
+            case G6HL2_SFX_AR2_EXPLODE:
+                wav = "weapons/physcannon/energy_sing_explosion2.wav";
+                break;
             default: break;
             }
-            if (!wav.empty()) {
-                // Single clean channel via playvol (avoids double-play phase crackling & audio channel saturation!)
-                (void)double_punch;
+            if (!extra_cmd.empty()) {
+                batch += extra_cmd;
+            } else if (!wav.empty()) {
                 batch += "playvol " + wav + " 1.0\n";
             }
             break;
@@ -1409,6 +1691,21 @@ int wmain(int argc, wchar_t** argv) {
         cb.muzzle_str    = st.shm->muzzle_flash_strength;
         cb.is_gravgun    = (st.shm->active_weapon == G6HL2_WEP_PHYSCANNON) ? 1.0f : 0.0f;
         cb.is_super_grav = (st.shm->host_flags & G6HL2_HOST_FLAG_SUPER_GRAVGUN) ? 1.0f : 0.0f;
+        cb.is_bugbait    = (st.shm->active_weapon == G6HL2_WEP_BUGBAIT) ? 1.0f : 0.0f;
+
+        uint32_t pcnt = std::min<uint32_t>(st.shm->overlay_proj_count, G6HL2_MAX_OVERLAY_PROJS);
+        cb.proj_count = static_cast<float>(pcnt);
+        for (uint32_t pi = 0; pi < pcnt; ++pi) {
+            const auto& op = st.shm->overlay_projs[pi];
+            cb.proj_pos[pi * 4 + 0]  = op.x;
+            cb.proj_pos[pi * 4 + 1]  = op.y;
+            cb.proj_pos[pi * 4 + 2]  = op.tx;
+            cb.proj_pos[pi * 4 + 3]  = op.ty;
+            cb.proj_info[pi * 4 + 0] = static_cast<float>(op.kind);
+            cb.proj_info[pi * 4 + 1] = op.dist;
+            cb.proj_info[pi * 4 + 2] = op.life;
+            cb.proj_info[pi * 4 + 3] = op.extra;
+        }
 
         bool got_cap = renderer.render_frame(cb);
 
