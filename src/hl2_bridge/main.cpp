@@ -160,8 +160,7 @@ SamplerState g_samp : register(s0);
 float evalOpaqueAlpha(float3 c) {
     float maxRG = max(c.r, c.g);
     float blueExcess = c.b - maxRG;
-    // Tight matte removes ALL chroma-key halo around weapons & HUD edges
-    return 1.0 - smoothstep(0.08, 0.24, blueExcess);
+    return 1.0 - smoothstep(0.10, 0.28, blueExcess);
 }
 
 float4 PSMain(VSOut i) : SV_TARGET {
@@ -198,14 +197,13 @@ float4 PSMain(VSOut i) : SV_TARGET {
     float opAvg = (op0 * 2.0 + evalOpaqueAlpha(c1) + evalOpaqueAlpha(c2) + evalOpaqueAlpha(c3) + evalOpaqueAlpha(c4)) / 6.0;
     float opA   = smoothstep(0.10, 0.92, opAvg);
 
-    // Region masks: distinguish genuine HL2 HUD regions (bottom edges, top weapon menu, center crosshair)
-    // from weapon sprites / muzzle flashes (which stay 100% original unshifted color!)
+    // Region masks: distinguish genuine HL2 HUD regions from weapon sprites/muzzle flashes!
     bool inCrosshair  = (abs(uv.x - 0.5) < 0.055 && abs(uv.y - 0.5) < 0.065);
     bool inTopMenu    = (uv.y < 0.26);
     bool inBottomHud  = (uv.y > 0.865 && (uv.x < 0.26 || uv.x > 0.72));
     bool inHudRegion  = (inCrosshair || inTopMenu || inBottomHud);
 
-    // Subtle translucent HUD box (very clean & open like reference HL2 HUD, no heavy dark bricks!)
+    // Subtle translucent HUD box (very clean & open like reference HL2 HUD)
     float maxRG  = max(c0.r, c0.g);
     float rawBox = saturate((0.96 - c0.b) / 0.96) * (1.0 - opA);
     float boxA   = (inBottomHud || inTopMenu) ? (rawBox * 0.16) : 0.0;
@@ -223,26 +221,23 @@ float4 PSMain(VSOut i) : SV_TARGET {
         wCol = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4) / (w0 + w1 + w2 + w3 + w4);
     }
     float wMaxRG = max(wCol.r, wCol.g);
-    // Hard-remove any leftover blue chroma spill
     if (wCol.b > wMaxRG) {
         wCol.b = min(wCol.b, wMaxRG * 0.94);
     }
-    // Remove accidental green tint on dark neutral metal edges
     float rgDiff = wCol.g - max(wCol.r, wCol.b);
     if (rgDiff > 0.02 && wCol.g < 0.45 && opA < 0.95) {
         wCol.g -= rgDiff * 0.75;
     }
 
-    // Apply real GTA VI world ambient lighting (day/sunset/night/indoors) + live muzzle flash illumination
+    // Apply real GTA VI world ambient lighting + live muzzle flash illumination
     bool selfLit = (wCol.r > wCol.b * 1.45 && wCol.r > 0.35);
     float3 worldLight = selfLit ? lerp(float3(ambient_r, ambient_g, ambient_b), float3(1.0, 1.0, 1.0), 0.78)
                                 : float3(ambient_r, ambient_g, ambient_b);
     float3 flashAdd = float3(muzzle_r, muzzle_g, muzzle_b) * (muzzle_str * 0.45);
     wCol = wCol * worldLight + wCol * flashAdd;
 
-    // Gentle classic HL2 warm amber-gold (#E8BC4A) ONLY on real HL2 HUD/crosshair/menu!
-    // Weapon muzzle sprites keep their exact original HL2 colors!
-    bool isHudGlyph = inHudRegion && (c0.r > 0.12 && c0.r >= c0.g * 0.95);
+    // Classic HL2 warm amber-gold (#E8BC4A) ONLY on genuine HL2 HUD/menu/crosshair glyphs!
+    bool isHudGlyph = inHudRegion && (c0.r > 0.10 && c0.r >= c0.g * 0.92);
 
     float3 pmWeapon = saturate(wCol) * opA;
     float3 pmRgb;
@@ -251,10 +246,8 @@ float4 PSMain(VSOut i) : SV_TARGET {
         pmRgb  = pmWeapon;
         finalA = opA;
     } else if (isHudGlyph) {
-        // Soft authentic Valve HL2 warm gold (matches reference screenshot, never neon-yellow!)
-        float lum = saturate(max(c0.r, c0.g) * 1.05);
+        float lum = saturate(max(c0.r, c0.g) * 1.12);
         float3 refGold = float3(0.95, 0.78, 0.28) * lum;
-        // Preserve red low-ammo / low-health warning tint when G is very low relative to R
         float redWarn = saturate((c0.r - c0.g * 2.2) * 2.5);
         float3 hudCol = lerp(refGold, float3(0.95, 0.22, 0.12) * lum, redWarn);
         pmRgb  = lerp(hudCol * hudA, pmWeapon, opA);
@@ -268,18 +261,6 @@ float4 PSMain(VSOut i) : SV_TARGET {
         spriteCol.b = min(spriteCol.b, max(spriteCol.r, spriteCol.g) * 0.92);
         pmRgb  = lerp(spriteCol * hudA, pmWeapon, opA);
         finalA = max(opA, hudA);
-    }
-
-    // Keep GTA VI bottom-center subtitles readable if a wide weapon clips into the subtitle band
-    if (!inBottomHud && !inCrosshair && !inTopMenu) {
-        float subX = smoothstep(0.20, 0.27, uv.x) * (1.0 - smoothstep(0.73, 0.80, uv.x));
-        float subY = smoothstep(0.78, 0.82, uv.y) * (1.0 - smoothstep(0.90, 0.94, uv.y));
-        float subMask = subX * subY;
-        if (subMask > 0.01) {
-            float fade = lerp(1.0, 0.12, subMask);
-            pmRgb  *= fade;
-            finalA *= fade;
-        }
     }
 
     float4 outCol = float4(saturate(pmRgb), saturate(finalA));
@@ -342,6 +323,7 @@ struct BridgeState {
     uint32_t last_read_ring = 0;
     int32_t current_weapon = G6HL2_WEP_PHYSCANNON;
     bool hl2_ready = false;
+    bool granted_weapons_once = false;
     bool debug_show_always = false;
 
     // Keep HL2 window unthrottled (remove WS_EX_LAYERED) while covered by vodka.exe -> full 60-120 FPS WGC!
@@ -907,9 +889,21 @@ static void process_host_commands(BridgeState& st) {
         case G6HL2_CMD_SELECT_WEAPON:
             if (e.arg0 >= 0 && e.arg0 < G6HL2_WEP_COUNT) {
                 st.current_weapon = e.arg0;
-                // Do NOT run impulse 101 here — it would reset HL2's HEALTH HUD back to 100!
-                batch += std::string("use ") + kWeaponClasses[e.arg0] + "\n";
+                // Guarantee HEV suit + all 11 weapons ONCE on first select (never resets HP afterwards!)
+                if (!st.granted_weapons_once) {
+                    st.granted_weapons_once = true;
+                    batch += "sv_cheats 1\ngive item_suit\nimpulse 101\nr_drawviewmodel 1\n";
+                }
+                batch += std::string("r_drawviewmodel 1\nuse ") + kWeaponClasses[e.arg0] + "\n";
             }
+            break;
+        case G6HL2_CMD_VIEWMODEL_FOV: {
+            int fov = std::clamp(e.arg0, 40, 100);
+            batch += "viewmodel_fov " + std::to_string(fov) + "\n";
+            break;
+        }
+        case G6HL2_CMD_IMPULSE_101:
+            batch += "sv_cheats 1\ngive item_suit\nimpulse 101\nr_drawviewmodel 1\n";
             break;
         case G6HL2_CMD_PRIMARY_FIRE:
             if (e.arg0) {
@@ -1240,12 +1234,15 @@ int wmain(int argc, wchar_t** argv) {
         bool show_overlay = false;
         HWND vodka_hwnd = find_vodka_hwnd(st.shm);
         g_global_vodka_hwnd.store(vodka_hwnd, std::memory_order_relaxed);
-        if (!vodka_proc && vodka_hwnd) {
-            DWORD vpid = 0;
-            GetWindowThreadProcessId(vodka_hwnd, &vpid);
-            if (vpid != 0 && vpid != vodka_pid_tracked) {
-                vodka_proc = OpenProcess(SYNCHRONIZE, FALSE, vpid);
+        // Only lock onto vodka_proc once the live GTA VI plugin sends a fresh heartbeat (<500ms)
+        if (!vodka_proc && host_age_ms < 500.0 && st.shm->host_pid != 0) {
+            DWORD vpid = st.shm->host_pid;
+            HANDLE hp = OpenProcess(SYNCHRONIZE, FALSE, vpid);
+            if (hp && WaitForSingleObject(hp, 0) == WAIT_TIMEOUT) {
+                vodka_proc = hp;
                 vodka_pid_tracked = vpid;
+            } else if (hp) {
+                CloseHandle(hp);
             }
         }
 
@@ -1331,7 +1328,7 @@ int wmain(int argc, wchar_t** argv) {
         st.shm->bridge_flags = bflags;
         st.shm->bridge_seq++;
 
-        Sleep(show_overlay ? 4 : 25); // crisp 90 Hz overlay capture, only Presents when HL2 updates frame!
+        Sleep(show_overlay ? 6 : 25); // smooth 60 Hz overlay capture without stealing GPU from GTA VI!
     }
 
     if (vodka_proc) CloseHandle(vodka_proc);

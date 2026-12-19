@@ -45,12 +45,13 @@ Start-Process -FilePath $BridgeExe -ArgumentList @('--hl2-dir', $StageHL2) -Work
 Write-Host @"
 
 ====================================================================
-  GTA VI x HALF-LIFE 2 (v2.0.0) - CONTROLS
+  GTA VI x HALF-LIFE 2 (v2.1.0) - CONTROLS
 ====================================================================
   F7             : First-Person Camera (VODKA)
   F3             : Toggle HL2 Mode
   F2             : Movement Mode (HL2 Orange Box / HL2 Classic / HL1 WON)
   N              : Noclip
+  ~              : Developer Console (sv_cheats, sv_gravity, host_timescale...)
   E              : Pick up / drop Frag Grenade
   1 - 6 / Wheel  : Weapon Menu (LMB confirm, RMB cancel)
   Space (hold)   : Auto-Bhop, Air-Strafe, Water Skimming

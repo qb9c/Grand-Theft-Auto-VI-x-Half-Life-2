@@ -45,8 +45,10 @@ typedef enum g6hl2_cmd_type {
     G6HL2_CMD_HL2_CONFIRM_WEAPON = 11, // arg0 = g6hl2_weapon_id_t (closes real HL2 menu instantly!)
     G6HL2_CMD_HL2_CANCEL_MENU    = 12, // closes real HL2 weapon menu immediately
     G6HL2_CMD_SYNC_HEALTH        = 13, // arg0 = health (1..100) synced to real HL2 HEALTH box
-    G6HL2_CMD_SET_SUPER_GRAVGUN  = 14, // arg0 = 1 (Blue Citadel Super Gravity Gun) / 0 (Orange)
+    G6HL2_CMD_SET_SUPER_GRAVGUN  = 14, // arg0 = 1 / 0 (legacy)
     G6HL2_CMD_PLAY_HL2_SFX       = 15, // arg0 = g6hl2_sfx_id_t
+    G6HL2_CMD_VIEWMODEL_FOV      = 16, // arg0 = fov (40..100) from HL2 console
+    G6HL2_CMD_IMPULSE_101        = 17, // re-grant suit/weapons via HL2 console
     G6HL2_CMD_SHUTDOWN           = 99
 } g6hl2_cmd_type_t;
 

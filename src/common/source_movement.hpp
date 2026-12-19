@@ -315,35 +315,15 @@ private:
 
     void apply_surf_slide(Vec3f n, Vec3f wishdir, float dt) noexcept
     {
+        (void)wishdir;
+        (void)dt;
         state.on_ground = false;
         state.surfing = true;
         state.surf_normal = n;
 
-        // Full 3D Source ClipVelocity onto the ramp plane (converts gravity & strafe into smooth ramp glide!)
-        state.velocity_hu = clip_velocity(state.velocity_hu, n, 1.005f);
-
-        // Classic Source surf momentum gain when strafing into the ramp (A/D into slope)
-        const float into_ramp = -(wishdir.x * n.x + wishdir.y * n.y);
-        const float hspd = len_2d(state.velocity_hu);
-        if (into_ramp > 0.12f && hspd > 40.0f) {
-            // Project current horizontal heading onto the ramp plane tangent
-            Vec3f tang = {state.velocity_hu.x / hspd, state.velocity_hu.y / hspd, 0.0f};
-            // Subtract normal component so boost strictly follows the ramp face
-            float tn = tang.x * n.x + tang.y * n.y + tang.z * n.z;
-            tang.x -= n.x * tn;
-            tang.y -= n.y * tn;
-            tang.z -= n.z * tn;
-            float tl = std::sqrt(tang.x * tang.x + tang.y * tang.y + tang.z * tang.z);
-            if (tl > 1e-4f) {
-                tang.x /= tl; tang.y /= tl; tang.z /= tl;
-                // Stronger boost on steeper ramps (typical 45 deg surf ramp: 1 - 0.707 = 0.293)
-                float slope_factor = std::clamp((1.0f - n.z) * 2.4f, 0.35f, 1.35f);
-                float surf_accel = 290.0f * slope_factor * into_ramp * dt;
-                state.velocity_hu.x += tang.x * surf_accel;
-                state.velocity_hu.y += tang.y * surf_accel;
-                state.velocity_hu.z += tang.z * surf_accel;
-            }
-        }
+        // Authentic Source ClipVelocity onto steep ramp plane (NO artificial speed boost on uphill slopes!)
+        // Speed comes naturally from gravity + downward ramp angle + Source air-strafing!
+        state.velocity_hu = clip_velocity(state.velocity_hu, n, 1.002f);
     }
 
     void move_and_collide(const SourceMoveInput& in, Vec3f fwd, Vec3f right, float dt, const WorldCollision& col) noexcept
@@ -585,14 +565,12 @@ private:
                 const float align = (hspd > 1e-4f && nxy > 1e-4f) ? (uphill / (hspd * nxy)) : 0.0f;
                 const float into_slope = -(wishdir.x * g_norm.x + wishdir.y * g_norm.y);
 
-                // Source Surf on steep slopes (<44 deg normal.z < 0.72) OR angled/side surfing on medium slopes (0.72..0.88)!
-                const bool steep_surf = (g_norm.z >= 0.18f && g_norm.z < 0.72f);
-                const bool medium_surf = (g_norm.z >= 0.72f && g_norm.z < 0.88f && hspd > 200.0f &&
-                                          (into_slope > 0.25f || was_surfing) && std::fabs(in.side_move) > 0.1f &&
-                                          std::fabs(in.forward_move) < 0.5f);
+                // Authentic Source Surf on steep slopes (<=45 deg ramp: normal.z < 0.72)!
+                // Walkable hills (<43 deg, normal.z >= 0.72) stay normal ground without artificial speed spikes!
+                const bool steep_surf = (g_norm.z >= 0.15f && g_norm.z < 0.72f);
 
                 // HL2 Ramp-Launch: hitting ramp head-on uphill at high speed launches you sky-high!
-                if (g_norm.z >= 0.30f && g_norm.z < 0.97f && !medium_surf &&
+                if (g_norm.z >= 0.30f && g_norm.z < 0.97f &&
                     uphill > 45.0f && align > 0.55f && hspd > 250.0f) {
                     float mult = (hspd > 500.0f || state.jumped_this_tick) ? 1.75f : 1.40f;
                     float launch_vz = std::clamp((uphill / std::max(g_norm.z, 0.35f)) * mult, 240.0f, 1380.0f);
@@ -602,11 +580,10 @@ private:
                     state.ramp_launched = true;
                     return;
                 }
-                if (steep_surf || medium_surf) {
-                    // Authentic Source SURF slide along slope (0 ground friction, smooth glide + acceleration!)
+                if (steep_surf) {
                     state.pos_m.z = std::max(state.pos_m.z, g_z + state.cur_foot_off);
                     apply_surf_slide(g_norm, wishdir, dt);
-                } else if (g_norm.z >= 0.68f) {
+                } else if (g_norm.z >= 0.72f) {
                     // Walkable ground / ramp / stairs
                     state.pos_m.z = g_z + state.cur_foot_off;
                     state.on_ground = true;
@@ -734,10 +711,10 @@ private:
         // Exact GoldSrc/Source AirAccelerate: wishspd capped at 30 hu/s, accel uses uncapped wishspeed!
         // During active Source SURF, raise air_accelerate for ultra-smooth CS:S / HL2 surf control!
         const float air_ref_spd = (params.mode == MoveMode::HL1Won || state.surfing) ? params.sprint_speed : wishspeed;
-        const float eff_air_accel = state.surfing ? std::max(params.air_accelerate, 120.0f) : params.air_accelerate;
+        const float eff_air_accel = state.surfing ? std::max(params.air_accelerate, 90.0f) : params.air_accelerate;
         const float eff_air_cap = (params.mode == MoveMode::HL1Won)
             ? (params.air_speed_cap * std::sqrt(std::clamp(100.0f * dt, 1.0f, 2.25f)))
-            : (state.surfing ? 40.0f : params.air_speed_cap);
+            : (state.surfing ? 32.0f : params.air_speed_cap);
         const float wishspd_capped = std::min(wishspeed, eff_air_cap);
         const float currentspeed = state.velocity_hu.x * wishdir.x + state.velocity_hu.y * wishdir.y;
         const float addspeed = wishspd_capped - currentspeed;
