@@ -160,7 +160,8 @@ SamplerState g_samp : register(s0);
 float evalOpaqueAlpha(float3 c) {
     float maxRG = max(c.r, c.g);
     float blueExcess = c.b - maxRG;
-    return 1.0 - smoothstep(0.10, 0.28, blueExcess);
+    // Balanced matte keeps weapons 100% solid & visible with zero blue/green fringe
+    return 1.0 - smoothstep(0.14, 0.34, blueExcess);
 }
 
 float4 PSMain(VSOut i) : SV_TARGET {
@@ -185,7 +186,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
 
     float2 uv = i.uv;
 
-    // Anti-aliased 5-tap blue-screen (#0000FF) matte & exact alpha recovery
+    // Anti-aliased 5-tap blue-screen (#0000FF) matte & exact additive-sprite recovery!
     float2 px = float2(inv_w, inv_h) * 0.50;
     float3 c0 = g_tex.Sample(g_samp, uv).rgb;
     float3 c1 = g_tex.Sample(g_samp, uv + float2( px.x,  px.y)).rgb;
@@ -195,22 +196,21 @@ float4 PSMain(VSOut i) : SV_TARGET {
 
     float op0   = evalOpaqueAlpha(c0);
     float opAvg = (op0 * 2.0 + evalOpaqueAlpha(c1) + evalOpaqueAlpha(c2) + evalOpaqueAlpha(c3) + evalOpaqueAlpha(c4)) / 6.0;
-    float opA   = smoothstep(0.10, 0.92, opAvg);
+    float opA   = smoothstep(0.08, 0.90, opAvg);
 
-    // Region masks: distinguish genuine HL2 HUD regions from weapon sprites/muzzle flashes!
+    // Region masks: distinguish genuine HL2 HUD regions from weapon sprites/muzzle flashes
     bool inCrosshair  = (abs(uv.x - 0.5) < 0.055 && abs(uv.y - 0.5) < 0.065);
     bool inTopMenu    = (uv.y < 0.26);
     bool inBottomHud  = (uv.y > 0.865 && (uv.x < 0.26 || uv.x > 0.72));
     bool inHudRegion  = (inCrosshair || inTopMenu || inBottomHud);
 
-    // Subtle translucent HUD box (very clean & open like reference HL2 HUD)
+    // Subtle HUD box backing (slightly stronger behind HEALTH/AMMO so it's readable anywhere)
     float maxRG  = max(c0.r, c0.g);
     float rawBox = saturate((0.96 - c0.b) / 0.96) * (1.0 - opA);
-    float boxA   = (inBottomHud || inTopMenu) ? (rawBox * 0.16) : 0.0;
+    float boxA   = (inBottomHud || inTopMenu) ? (rawBox * 0.22) : 0.0;
     float hudA   = saturate(maxRG * 1.18) * (1.0 - opA);
-    float alpha  = saturate(max(opA, max(boxA, hudA)));
 
-    // Clean opaque weapon color with neutral blue/green edge despill (ZERO green or blue fringe!)
+    // Clean opaque weapon color with neutral blue/green despill (keeps weapons bright & clear!)
     float3 wCol = c0;
     if (opA > 0.01 && opA < 0.98) {
         float w0 = evalOpaqueAlpha(c0) + 0.001;
@@ -220,29 +220,30 @@ float4 PSMain(VSOut i) : SV_TARGET {
         float w4 = evalOpaqueAlpha(c4);
         wCol = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4) / (w0 + w1 + w2 + w3 + w4);
     }
+    bool isCyanCore = (wCol.g > wCol.r * 1.14 && wCol.g > 0.14 && is_super_grav > 0.5);
     float wMaxRG = max(wCol.r, wCol.g);
-    if (wCol.b > wMaxRG) {
-        wCol.b = min(wCol.b, wMaxRG * 0.94);
+    if (!isCyanCore && wCol.b > wMaxRG) {
+        wCol.b = min(wCol.b, wMaxRG * 0.92);
     }
     float rgDiff = wCol.g - max(wCol.r, wCol.b);
-    if (rgDiff > 0.02 && wCol.g < 0.45 && opA < 0.95) {
+    if (!isCyanCore && rgDiff > 0.02 && wCol.g < 0.45 && opA < 0.95) {
         wCol.g -= rgDiff * 0.75;
     }
 
-    // Apply real GTA VI world ambient lighting + live muzzle flash illumination
-    bool selfLit = (wCol.r > wCol.b * 1.45 && wCol.r > 0.35);
-    float3 worldLight = selfLit ? lerp(float3(ambient_r, ambient_g, ambient_b), float3(1.0, 1.0, 1.0), 0.78)
-                                : float3(ambient_r, ambient_g, ambient_b);
-    float3 flashAdd = float3(muzzle_r, muzzle_g, muzzle_b) * (muzzle_str * 0.45);
+    // Apply real GTA VI world ambient lighting (clamped >= 0.75 so weapons never turn invisible/dark!)
+    bool selfLit = (wCol.r > wCol.b * 1.45 && wCol.r > 0.35) || isCyanCore;
+    float3 clampedAmb = max(float3(ambient_r, ambient_g, ambient_b), float3(0.76, 0.76, 0.78));
+    float3 worldLight = selfLit ? lerp(clampedAmb, float3(1.0, 1.0, 1.0), 0.78) : clampedAmb;
+    float3 flashAdd = float3(muzzle_r, muzzle_g, muzzle_b) * (muzzle_str * 0.38);
     wCol = wCol * worldLight + wCol * flashAdd;
 
-    // Classic HL2 warm amber-gold (#E8BC4A) ONLY on genuine HL2 HUD/menu/crosshair glyphs!
     bool isHudGlyph = inHudRegion && (c0.r > 0.10 && c0.r >= c0.g * 0.92);
+    bool isCyanSprite = (is_super_grav > 0.5 && c0.g > c0.r * 1.12 && c0.g > 0.12);
 
     float3 pmWeapon = saturate(wCol) * opA;
     float3 pmRgb;
     float  finalA;
-    if (opA >= 0.92 && !inCrosshair) {
+    if (opA >= 0.90 && !inCrosshair) {
         pmRgb  = pmWeapon;
         finalA = opA;
     } else if (isHudGlyph) {
@@ -252,32 +253,42 @@ float4 PSMain(VSOut i) : SV_TARGET {
         float3 hudCol = lerp(refGold, float3(0.95, 0.22, 0.12) * lum, redWarn);
         pmRgb  = lerp(hudCol * hudA, pmWeapon, opA);
         finalA = max(hudA, max(opA, boxA));
+    } else if (isCyanSprite) {
+        // Blue Citadel Super Gravity Gun electric cyan glow & claw arcs (zero pink!)
+        float3 cyanCol = float3(c0.r * 0.65, c0.g * 1.08, saturate(c0.g * 1.32));
+        pmRgb  = lerp(cyanCol * hudA, pmWeapon, opA);
+        finalA = max(opA, hudA);
     } else if (maxRG < 0.06 && boxA > 0.01) {
         pmRgb  = float3(0.0, 0.0, 0.0);
         finalA = boxA;
     } else {
-        // Weapon silhouette & original weapon muzzle sprites (zero yellow shift!)
-        float3 spriteCol = saturate(c0);
-        spriteCol.b = min(spriteCol.b, max(spriteCol.r, spriteCol.g) * 0.92);
-        pmRgb  = lerp(spriteCol * hudA, pmWeapon, opA);
-        finalA = max(opA, hudA);
+        // EXACT additive muzzle-flash & Gravity Gun glow recovery on blue #0000FF backdrop!
+        // Removes the background B=1.0 so additive orange/gold HL2 sprites NEVER turn pink/magenta!
+        float hotWhite = smoothstep(0.84, 0.99, min(c0.r, c0.g));
+        float trueB = lerp(min(c0.r, c0.g) * 0.20, 0.70, hotWhite);
+        float3 spriteCol = float3(c0.r, c0.g, trueB);
+        float spA = saturate(maxRG * 1.15) * (1.0 - opA);
+        pmRgb  = lerp(spriteCol * spA, pmWeapon, opA);
+        finalA = max(opA, spA);
     }
 
     float4 outCol = float4(saturate(pmRgb), saturate(finalA));
 
-    // Classic orange Gravity Gun barrel/core glow right around the muzzle prongs (no blue super mode!)
+    // Subtle authentic Gravity Gun core glow right around the muzzle prongs (never floods the screen!)
     if (is_gravgun > 0.5) {
         float2 muzzle = float2(0.625, 0.715);
         float2 md = (i.uv - muzzle) * float2(1.7778, 1.0);
         float mr = length(md);
-        float pulse = 0.84 + 0.16 * sin(time_sec * 16.0);
-        float baseGlow = (0.16 + grav_hold * 0.30 + grav_flash * 0.55) * pulse;
-        float coreHalo = (1.0 - smoothstep(0.015, 0.11 + grav_hold * 0.05 + grav_flash * 0.12, mr)) * baseGlow;
-        float hotCenter = (1.0 - smoothstep(0.005, 0.040, mr)) * (0.14 + grav_hold * 0.28 + grav_flash * 0.50);
+        float pulse = 0.86 + 0.14 * sin(time_sec * 16.0);
+        float baseGlow = (0.14 + grav_hold * 0.24 + grav_flash * 0.32) * pulse;
+        float coreHalo = (1.0 - smoothstep(0.012, 0.085 + grav_hold * 0.03 + grav_flash * 0.04, mr)) * baseGlow;
+        float hotCenter = (1.0 - smoothstep(0.004, 0.030, mr)) * (0.12 + grav_hold * 0.22 + grav_flash * 0.30);
         float ga = saturate(coreHalo + hotCenter);
-        float3 gTint = float3(1.00, 0.62, 0.14);
+        float3 gTint = (is_super_grav > 0.5)
+            ? float3(0.28, 0.78, 1.00)  // Blue Super Gravity Gun!
+            : float3(1.00, 0.60, 0.12); // Classic Orange Gravity Gun!
         outCol.rgb = saturate(outCol.rgb + gTint * ga);
-        outCol.a   = saturate(max(outCol.a, ga * 0.72));
+        outCol.a   = saturate(max(outCol.a, ga * 0.65));
     }
 
     return outCol;
@@ -296,11 +307,20 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             UINT sz = sizeof(buf);
             if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, buf, &sz, sizeof(RAWINPUTHEADER)) != static_cast<UINT>(-1)) {
                 auto* raw = reinterpret_cast<RAWINPUT*>(buf);
-                if (raw->header.dwType == RIM_TYPEMOUSE &&
-                    (raw->data.mouse.usButtonFlags & RI_MOUSE_WHEEL)) {
-                    SHORT delta = static_cast<SHORT>(raw->data.mouse.usButtonData);
-                    if (delta > 0) InterlockedIncrement(reinterpret_cast<volatile LONG*>(&g_global_shm->wheel_steps));
-                    else if (delta < 0) InterlockedDecrement(reinterpret_cast<volatile LONG*>(&g_global_shm->wheel_steps));
+                if (raw->header.dwType == RIM_TYPEMOUSE) {
+                    if ((raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
+                        if (raw->data.mouse.lLastX != 0) {
+                            InterlockedExchangeAdd(reinterpret_cast<volatile LONG*>(&g_global_shm->mouse_dx), raw->data.mouse.lLastX);
+                        }
+                        if (raw->data.mouse.lLastY != 0) {
+                            InterlockedExchangeAdd(reinterpret_cast<volatile LONG*>(&g_global_shm->mouse_dy), raw->data.mouse.lLastY);
+                        }
+                    }
+                    if (raw->data.mouse.usButtonFlags & RI_MOUSE_WHEEL) {
+                        SHORT delta = static_cast<SHORT>(raw->data.mouse.usButtonData);
+                        if (delta > 0) InterlockedIncrement(reinterpret_cast<volatile LONG*>(&g_global_shm->wheel_steps));
+                        else if (delta < 0) InterlockedDecrement(reinterpret_cast<volatile LONG*>(&g_global_shm->wheel_steps));
+                    }
                 }
             }
         }
@@ -960,23 +980,15 @@ static void process_host_commands(BridgeState& st) {
             }
             break;
         case G6HL2_CMD_GRAVGUN_PUNT:
-            // Always play full un-cut original HL2 Gravity Gun punt sound!
-            batch += "playvol weapons/physcannon/superphys_launch1.wav 1.0\n";
+            // Clean punt without spawning a giant flash prop right in front of the camera (NEVER floods screen yellow or stalls!)
+            batch += "ent_fire g6_hold_prop Kill\n+attack\nwait 4\n-attack\nplayvol weapons/physcannon/superphys_launch1.wav 0.85\n";
             if (e.arg1 >= 1) {
-                batch += "playvol physics/metal/metal_solid_impact_hard4.wav 0.95\n";
-            }
-            if (e.arg0 == 2) {
-                batch += "+attack\n";
-                schedule_hl2_cmd(st, 75, "-attack\nent_fire g6_hold_prop Kill");
-            } else {
-                batch += "setang 0 0 0\nent_fire g6_hold_prop Kill\nent_fire g6_hold_tmpl ForceSpawn\n";
-                schedule_hl2_cmd(st, 30, "ent_fire g6_hold_prop EnableMotion\n+attack");
-                schedule_hl2_cmd(st, 105, "-attack\nent_fire g6_hold_prop Kill");
+                batch += "playvol physics/metal/metal_sheet_impact_hard6.wav 0.80\n";
             }
             break;
         case G6HL2_CMD_GRAVGUN_DRYFIRE:
-            batch += "+attack2\n";
-            schedule_hl2_cmd(st, 75, "-attack2");
+            // Never press +attack2 on empty grab -> claws never falsely open!
+            batch += "ent_fire g6_hold_prop Kill\nplayvol weapons/physcannon/physcannon_dryfire.wav 0.75\n";
             break;
         case G6HL2_CMD_HL2_SLOT:
             if (e.arg0 >= 1 && e.arg0 <= 6) {
@@ -1010,9 +1022,9 @@ static void process_host_commands(BridgeState& st) {
             break;
         case G6HL2_CMD_PLAY_HL2_SFX: {
             static const char* kSurfNames[] = {
-                "concrete", "metal", "dirt", "grass", "sand", "wood", "tile", "gravel", "slosh"
+                "concrete", "metal", "dirt", "grass", "sand", "wood", "tile", "gravel", "slosh", "chainlink", "metal"
             };
-            int sidx = std::clamp(e.arg1, 0, 8);
+            int sidx = std::clamp(e.arg1, 0, 10);
             const char* surf = kSurfNames[sidx];
 
             std::string wav;
@@ -1058,6 +1070,15 @@ static void process_host_commands(BridgeState& st) {
                 case G6HL2_SURF_SAND:
                     wav = "physics/surfaces/sand_impact_bullet" + std::to_string(v + 1) + ".wav";
                     break;
+                case G6HL2_SURF_CHAINLINK:
+                    // Authentic HL2 chainlink fence clang!
+                    wav = "physics/metal/metal_chainlink_impact_hard" + std::to_string((v % 3) + 1) + ".wav";
+                    break;
+                case G6HL2_SURF_SIGN:
+                    // Crisp hollow metal street sign / pole ring!
+                    wav = (v & 1) ? "physics/metal/metal_sheet_impact_hard2.wav"
+                                  : "physics/metal/metal_box_impact_hard1.wav";
+                    break;
                 case G6HL2_SURF_WOOD:
                     wav = "physics/wood/wood_solid_impact_hard" + std::to_string((v % 3) + 1) + ".wav";
                     break;
@@ -1083,6 +1104,12 @@ static void process_host_commands(BridgeState& st) {
                 case G6HL2_SURF_GRASS:
                 case G6HL2_SURF_SAND:
                     wav = "physics/surfaces/sand_impact_bullet" + std::to_string(v + 1) + ".wav";
+                    break;
+                case G6HL2_SURF_CHAINLINK:
+                    wav = "physics/metal/metal_chainlink_impact_hard" + std::to_string((v % 3) + 1) + ".wav";
+                    break;
+                case G6HL2_SURF_SIGN:
+                    wav = "physics/metal/metal_box_impact_bullet" + std::to_string((v % 3) + 1) + ".wav";
                     break;
                 case G6HL2_SURF_WOOD:
                     wav = "physics/wood/wood_solid_impact_bullet" + std::to_string((v % 5) + 1) + ".wav";

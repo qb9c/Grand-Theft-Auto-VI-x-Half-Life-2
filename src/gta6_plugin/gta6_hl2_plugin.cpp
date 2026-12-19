@@ -171,6 +171,7 @@ int32_t               g_last_wheel = 0;
 g6hl2::SourceMovementSim g_move{};
 bool   g_hl2_active         = true;
 bool   g_noclip             = false;
+bool   g_super_gravgun      = false;
 bool   g_ped_hidden_by_us   = false;
 int    g_current_weapon     = G6HL2_WEP_PHYSCANNON;
 int    g_pending_weapon     = G6HL2_WEP_PHYSCANNON;
@@ -181,6 +182,10 @@ bool   g_rpg_laser_on       = true;
 bool   g_crossbow_zoomed    = false;
 int32_t g_fp_cam            = 0;
 float  g_hl2_fov            = 90.0f;
+float  g_fp_yaw             = 0.0f;
+float  g_fp_pitch           = 0.0f;
+bool   g_fp_rot_init        = false;
+float  g_mouse_sens         = 2.2f; // Standard Source m_yaw 0.022 * sensitivity 2.2 (change via console 'sensitivity')
 
 vise::NativeHandle g_held_entity{};
 float              g_held_dist       = 3.4f;
@@ -222,6 +227,7 @@ bool                     g_prev_vk[256]{};
 
 static void show_banner(const char* text, float seconds = 2.2f);
 static void push_bridge_cmd(g6hl2_cmd_type_t type, int32_t arg0 = 0, int32_t arg1 = 0);
+static HWND get_own_game_hwnd();
 
 static void con_print(const std::string& line) {
     if (g_con_log.size() >= 64) g_con_log.erase(g_con_log.begin());
@@ -277,8 +283,8 @@ static void execute_console_command(
     char buf[128];
     if (cmd == "help") {
         con_print("Commands: sv_cheats, sv_gravity, host_timescale, noclip, god, notarget,");
-        con_print("  impulse 101, cl_showpos, viewmodel_fov, sv_airaccelerate, sv_accelerate,");
-        con_print("  sv_friction, sv_maxvelocity, hl2_normspeed, hl2_sprintspeed, kill, clear");
+        con_print("  impulse 101, cl_showpos, fov, sensitivity, viewmodel_fov,");
+        con_print("  sv_airaccelerate, sv_accelerate, sv_friction, sv_maxvelocity, kill, clear");
     } else if (cmd == "clear") {
         g_con_log.clear();
     } else if (cmd == "sv_cheats") {
@@ -441,6 +447,15 @@ static void execute_console_command(
             std::snprintf(buf, sizeof(buf), "fov = %.0f", g_hl2_fov);
             con_print(buf);
         }
+    } else if (cmd == "sensitivity") {
+        if (arg.empty()) {
+            std::snprintf(buf, sizeof(buf), "\"sensitivity\" = \"%.2f\"", g_mouse_sens);
+            con_print(buf);
+        } else {
+            g_mouse_sens = std::clamp(static_cast<float>(std::atof(arg.c_str())), 0.1f, 12.0f);
+            std::snprintf(buf, sizeof(buf), "sensitivity = %.2f", g_mouse_sens);
+            con_print(buf);
+        }
     } else if (cmd == "kill") {
         if (ped.valid() && ped.exists()) {
             ped.set_health(0, ped.handle(), true, false);
@@ -465,7 +480,7 @@ static void poll_console_typing(
         return jp;
     };
 
-    const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+    const bool shift = ((GetAsyncKeyState(VK_SHIFT) | GetAsyncKeyState(VK_LSHIFT) | GetAsyncKeyState(VK_RSHIFT)) & 0x8000) != 0;
 
     if (just_pressed(VK_ESCAPE)) {
         g_console_open = false;
@@ -477,17 +492,19 @@ static void poll_console_typing(
         execute_console_command(line, inv, player, ped, world);
         return;
     }
-    if (just_pressed(VK_BACK)) {
+    // Support BOTH Backspace AND Delete so users whose MFGUnlocker binds Backspace can delete cleanly!
+    if (just_pressed(VK_BACK) || just_pressed(VK_DELETE)) {
         if (!g_con_input.empty()) g_con_input.pop_back();
         return;
     }
-    if (just_pressed(VK_UP) && !g_con_history.empty()) {
+    // History via PageUp/PageDown (and Up/Down) without triggering GTA phone!
+    if ((just_pressed(VK_PRIOR) || just_pressed(VK_UP)) && !g_con_history.empty()) {
         if (g_con_hist_idx < 0) g_con_hist_idx = static_cast<int>(g_con_history.size()) - 1;
         else if (g_con_hist_idx > 0) g_con_hist_idx--;
         g_con_input = g_con_history[g_con_hist_idx];
         return;
     }
-    if (just_pressed(VK_DOWN) && !g_con_history.empty()) {
+    if ((just_pressed(VK_NEXT) || just_pressed(VK_DOWN)) && !g_con_history.empty()) {
         if (g_con_hist_idx >= 0 && g_con_hist_idx + 1 < static_cast<int>(g_con_history.size())) {
             g_con_hist_idx++;
             g_con_input = g_con_history[g_con_hist_idx];
@@ -500,9 +517,9 @@ static void poll_console_typing(
     if (just_pressed(VK_TAB) && !g_con_input.empty()) {
         static const char* kCmds[] = {
             "sv_cheats ", "sv_gravity ", "host_timescale ", "noclip", "god", "notarget",
-            "impulse 101", "cl_showpos ", "viewmodel_fov ", "sv_airaccelerate ",
-            "sv_accelerate ", "sv_friction ", "sv_maxvelocity ", "hl2_normspeed ",
-            "hl2_sprintspeed ", "kill", "clear", "help"
+            "impulse 101", "cl_showpos ", "fov ", "sensitivity ", "viewmodel_fov ",
+            "sv_airaccelerate ", "sv_accelerate ", "sv_friction ", "sv_maxvelocity ",
+            "hl2_normspeed ", "hl2_sprintspeed ", "kill", "clear", "help"
         };
         for (const char* c : kCmds) {
             if (std::strncmp(c, g_con_input.c_str(), g_con_input.size()) == 0) {
@@ -511,6 +528,37 @@ static void poll_console_typing(
             }
         }
         return;
+    }
+
+    // Mouse click support on [X] close button and [Submit] button inside Console window!
+    if (just_pressed(VK_LBUTTON)) {
+        HWND hwnd = get_own_game_hwnd();
+        if (hwnd) {
+            POINT pt{};
+            RECT cr{};
+            if (GetCursorPos(&pt) && ScreenToClient(hwnd, &pt) && GetClientRect(hwnd, &cr) && cr.right > 320 && cr.bottom > 200) {
+                float W = static_cast<float>(cr.right);
+                float cw = std::min(720.0f, W * 0.56f);
+                float ch = 390.0f;
+                float cx0 = (W - cw) * 0.5f;
+                float cy0 = 42.0f;
+                float mx = static_cast<float>(pt.x);
+                float my = static_cast<float>(pt.y);
+                // Top-right [X] close button
+                if (mx >= cx0 + cw - 30.0f && mx <= cx0 + cw - 2.0f && my >= cy0 + 2.0f && my <= cy0 + 26.0f) {
+                    g_console_open = false;
+                    return;
+                }
+                // Bottom-right [Submit] button
+                float lx = cx0 + 10.0f, lw = cw - 20.0f, iy = cy0 + ch - 38.0f, iw = lw - 86.0f;
+                if (mx >= lx + iw + 6.0f && mx <= lx + lw && my >= iy && my <= iy + 28.0f) {
+                    std::string line = g_con_input;
+                    g_con_input.clear();
+                    execute_console_command(line, inv, player, ped, world);
+                    return;
+                }
+            }
+        }
     }
 
     if (g_con_input.size() >= 84) return;
@@ -524,9 +572,13 @@ static void poll_console_typing(
     for (int vk = VK_NUMPAD0; vk <= VK_NUMPAD9; ++vk) {
         if (just_pressed(vk)) g_con_input.push_back(static_cast<char>('0' + (vk - VK_NUMPAD0)));
     }
-    if (just_pressed(VK_SPACE))       g_con_input.push_back(' ');
+    if (just_pressed(VK_SPACE)) g_con_input.push_back(' ');
     if (just_pressed(VK_OEM_PERIOD) || just_pressed(VK_DECIMAL)) g_con_input.push_back('.');
-    if (just_pressed(VK_OEM_MINUS))   g_con_input.push_back(shift ? '_' : '-');
+    if (just_pressed(VK_OEM_MINUS)) {
+        // Smart underscore: Shift+- always types '_'; also typing '-' right after a letter inside a cvar types '_'!
+        bool after_letter = !g_con_input.empty() && g_con_input.back() >= 'a' && g_con_input.back() <= 'z';
+        g_con_input.push_back((shift || after_letter) ? '_' : '-');
+    }
 }
 
 // Moving-platform / car-surfing ground entity tracker (exact Source m_hGroundEntity physics!)
@@ -756,8 +808,8 @@ static g6hl2_surface_id_t detect_surface_at_hit(
     if (hit_ent.valid()) {
         if (inv.call<bool>(vise::natives::ENTITY::IS_ENTITY_A_VEHICLE, hit_ent)) return G6HL2_SURF_METAL;
         if (inv.call<bool>(vise::natives::ENTITY::IS_ENTITY_AN_OBJECT, hit_ent)) {
-            // Street signs / poles / bins along roads -> sheet metal; props off-road -> wood!
-            return on_or_near_road ? G6HL2_SURF_METAL : G6HL2_SURF_WOOD;
+            // Street signs / hollow poles along roads -> SIGN; fences/gates -> CHAINLINK!
+            return on_or_near_road ? G6HL2_SURF_SIGN : G6HL2_SURF_CHAINLINK;
         }
     }
     if (auto wz = vise::game::Water::get_water_height(inv, hit_pos); wz.has_value() && std::fabs(*wz - hit_pos.z) < 0.45f) {
@@ -765,9 +817,9 @@ static g6hl2_surface_id_t detect_surface_at_hit(
     }
     if (vise::game::Interior(inv).from_entity(player_ped) != 0) return G6HL2_SURF_CONCRETE;
 
-    // Vertical geometry (trees, fences, poles, walls) vs horizontal ground
+    // Vertical geometry: fences/gates along roads -> chainlink; wooden poles/trees off-road -> wood!
     if (hit_normal.z < 0.55f) {
-        return on_or_near_road ? G6HL2_SURF_METAL : G6HL2_SURF_WOOD;
+        return on_or_near_road ? G6HL2_SURF_CHAINLINK : G6HL2_SURF_WOOD;
     }
     if (on_or_near_road) return G6HL2_SURF_CONCRETE;
     if (hit_pos.z < 3.8f) return G6HL2_SURF_SAND;
@@ -792,32 +844,45 @@ static EntityWeightInfo compute_entity_weight(vise::game::NativeInvoker inv, vis
     EntityWeightInfo w{};
     if (is_ped) {
         w.weight_cls = 0; w.mass_scale = 1.0f; w.hold_dist = 3.2f;
-        w.punt_speed = 32.0f; w.punt_vz = 1.5f; w.kp = 11.0f; w.max_pull = 22.0f;
+        w.punt_speed = g_super_gravgun ? 55.0f : 32.0f;
+        w.punt_vz = 1.5f; w.kp = g_super_gravgun ? 14.0f : 11.0f; w.max_pull = 26.0f;
         return w;
     }
     if (!is_veh) {
         w.weight_cls = 0; w.mass_scale = 1.0f; w.hold_dist = 3.0f;
-        w.punt_speed = 36.0f; w.punt_vz = 1.8f; w.kp = 10.5f; w.max_pull = 22.0f;
+        w.punt_speed = g_super_gravgun ? 58.0f : 36.0f;
+        w.punt_vz = 1.8f; w.kp = g_super_gravgun ? 14.0f : 10.5f; w.max_pull = 26.0f;
         return w;
     }
-    // Realistic per-vehicle-class weight! Planes/helicopters/trains/boats are super heavy; cars have realistic throw!
     int32_t vcls = inv.call<int32_t>(vise::natives::VEHICLE::GET_VEHICLE_CLASS, h);
     if (vcls == 15 || vcls == 16 || vcls == 21 || vcls == 14) {
-        // Helicopters (15), Planes (16), Trains (21), Boats (14): super heavy!
-        w.weight_cls = 2; w.mass_scale = 0.12f; w.hold_dist = 9.0f;
-        w.punt_speed = 5.5f; w.punt_vz = 0.8f; w.kp = 2.4f; w.max_pull = 6.0f;
+        // Planes, helicopters, trains, boats: super heavy in Orange mode, liftable & throwable in Blue Super mode!
+        w.weight_cls = g_super_gravgun ? 1 : 2;
+        w.mass_scale = g_super_gravgun ? 0.55f : 0.12f;
+        w.hold_dist  = 8.5f;
+        w.punt_speed = g_super_gravgun ? 22.0f : 5.5f;
+        w.punt_vz    = g_super_gravgun ? 3.5f : 0.8f;
+        w.kp         = g_super_gravgun ? 7.5f : 2.4f;
+        w.max_pull   = g_super_gravgun ? 16.0f : 6.0f;
     } else if (vcls == 10 || vcls == 11 || vcls == 12 || vcls == 17 || vcls == 19 || vcls == 20) {
-        // Industrial, Utility, Vans, Service, Military, Commercial trucks/buses: heavy!
-        w.weight_cls = 2; w.mass_scale = 0.28f; w.hold_dist = 6.8f;
-        w.punt_speed = 10.5f; w.punt_vz = 1.6f; w.kp = 4.2f; w.max_pull = 10.0f;
+        // Trucks, buses, vans: heavy in Orange, effortless in Blue Super mode!
+        w.weight_cls = g_super_gravgun ? 1 : 2;
+        w.mass_scale = g_super_gravgun ? 0.78f : 0.28f;
+        w.hold_dist  = 6.4f;
+        w.punt_speed = g_super_gravgun ? 32.0f : 10.5f;
+        w.punt_vz    = g_super_gravgun ? 4.0f : 1.6f;
+        w.kp         = g_super_gravgun ? 9.5f : 4.2f;
+        w.max_pull   = g_super_gravgun ? 20.0f : 10.0f;
     } else if (vcls == 8 || vcls == 13) {
-        // Motorcycles (8) & Cycles (13): light vehicle
-        w.weight_cls = 1; w.mass_scale = 0.72f; w.hold_dist = 4.0f;
-        w.punt_speed = 24.0f; w.punt_vz = 2.4f; w.kp = 9.0f; w.max_pull = 18.0f;
+        w.weight_cls = 1; w.mass_scale = g_super_gravgun ? 1.0f : 0.72f; w.hold_dist = 4.0f;
+        w.punt_speed = g_super_gravgun ? 45.0f : 24.0f;
+        w.punt_vz = 2.4f; w.kp = g_super_gravgun ? 12.0f : 9.0f; w.max_pull = 24.0f;
     } else {
-        // Standard passenger cars / SUVs / sports / police cruisers: realistic solid car weight!
-        w.weight_cls = 1; w.mass_scale = 0.50f; w.hold_dist = 5.6f;
-        w.punt_speed = 17.5f; w.punt_vz = 2.6f; w.kp = 6.8f; w.max_pull = 15.0f;
+        // Cars / SUVs / police: solid realistic weight in Orange, high-capacity lift/throw in Blue Super mode!
+        w.weight_cls = 1; w.mass_scale = g_super_gravgun ? 0.90f : 0.50f; w.hold_dist = 5.4f;
+        w.punt_speed = g_super_gravgun ? 38.0f : 17.5f;
+        w.punt_vz = g_super_gravgun ? 4.2f : 2.6f;
+        w.kp = g_super_gravgun ? 11.0f : 6.8f; w.max_pull = g_super_gravgun ? 24.0f : 15.0f;
     }
     return w;
 }
@@ -909,6 +974,7 @@ static void release_gravgun_entity(vise::game::NativeInvoker inv, vise::NativeHa
 
 static void destroy_fp_cam(vise::game::Camera& cam) {
     g_crossbow_zoomed = false;
+    g_fp_rot_init = false;
     if (g_fp_cam != 0) {
         cam.render_script_cams(false, false, 0);
         cam.destroy_cam(g_fp_cam, false);
@@ -1133,6 +1199,7 @@ static void damage_and_knock_entity(
 }
 
 static std::optional<vise::game::World::RaycastHit> cast_cone_entity_ray(
+    vise::game::NativeInvoker inv,
     vise::game::World& world,
     vise::Vec3 origin,
     vise::Vec3 fwd,
@@ -1141,7 +1208,6 @@ static std::optional<vise::game::World::RaycastHit> cast_cone_entity_ray(
     float max_dist,
     vise::NativeHandle ignore_ped)
 {
-    // 9-ray cone sweep (catches standing peds, prone ragdolls on ground, props, and vehicles!)
     static constexpr float kOffsets[9][2] = {
         {0.0f, 0.0f}, {0.03f, 0.0f}, {-0.03f, 0.0f}, {0.0f, 0.03f}, {0.0f, -0.03f},
         {0.055f, 0.035f}, {-0.055f, 0.035f}, {0.055f, -0.045f}, {-0.055f, -0.045f}
@@ -1151,7 +1217,12 @@ static std::optional<vise::game::World::RaycastHit> cast_cone_entity_ray(
         auto hit = world.raycast(origin, vec_add(origin, vec_scale(d, max_dist)), -1, ignore_ped, 4);
         if (hit.has_value() && hit->hit && hit->entity.valid() &&
             !vise::game::handles_equal(hit->entity, ignore_ped)) {
-            return hit;
+            // Only grab/hit real movable entities (vehicles, peds, objects — NEVER static world ground/walls!)
+            const bool valid_type =
+                inv.call<bool>(vise::natives::ENTITY::IS_ENTITY_A_VEHICLE, hit->entity) ||
+                inv.call<bool>(vise::natives::ENTITY::IS_ENTITY_A_PED, hit->entity) ||
+                inv.call<bool>(vise::natives::ENTITY::IS_ENTITY_AN_OBJECT, hit->entity);
+            if (valid_type) return hit;
         }
     }
     return std::nullopt;
@@ -1224,7 +1295,7 @@ static void handle_primary_fire(
     case G6HL2_WEP_CROWBAR: {
         push_bridge_cmd(G6HL2_CMD_PRIMARY_FIRE, 1, 80);
         g_recoil_kick = 0.45f;
-        auto ent_hit = cast_cone_entity_ray(world, cam_pos, cam_fwd, cam_right, cam_up, 2.9f, player_ped);
+        auto ent_hit = cast_cone_entity_ray(inv, world, cam_pos, cam_fwd, cam_right, cam_up, 2.9f, player_ped);
         if (ent_hit.has_value()) {
             bool is_veh = inv.call<bool>(vise::natives::ENTITY::IS_ENTITY_A_VEHICLE, ent_hit->entity);
             auto surf = detect_surface_at_hit(inv, player_ped, ent_hit->coords, ent_hit->normal, ent_hit->entity);
@@ -1275,8 +1346,8 @@ static void handle_primary_fire(
                     }
                 }
             }
-            auto hit = cast_cone_entity_ray(world, cam_pos, cam_fwd, cam_right, cam_up, 15.0f, player_ped);
-            trigger_muzzle_light(1.0f, 0.58f, 0.14f, 1.0f);
+            auto hit = cast_cone_entity_ray(inv, world, cam_pos, cam_fwd, cam_right, cam_up, g_super_gravgun ? 28.0f : 15.0f, player_ped);
+            trigger_muzzle_light(g_super_gravgun ? 0.25f : 1.0f, g_super_gravgun ? 0.78f : 0.58f, g_super_gravgun ? 1.0f : 0.14f, 0.90f);
             if (hit.has_value()) {
                 bool is_veh = inv.call<bool>(vise::natives::ENTITY::IS_ENTITY_A_VEHICLE, hit->entity);
                 bool is_ped = inv.call<bool>(vise::natives::ENTITY::IS_ENTITY_A_PED, hit->entity);
@@ -1444,7 +1515,7 @@ static void handle_secondary_fire(
                     }
                 }
             }
-            auto hit = cast_cone_entity_ray(world, cam_pos, cam_fwd, cam_right, cam_up, 20.0f, player_ped);
+            auto hit = cast_cone_entity_ray(inv, world, cam_pos, cam_fwd, cam_right, cam_up, g_super_gravgun ? 28.0f : 20.0f, player_ped);
             if (hit.has_value() && hit->entity.valid()) {
                 g_held_entity = hit->entity;
                 g_held_is_vehicle = inv.call<bool>(vise::natives::ENTITY::IS_ENTITY_A_VEHICLE, g_held_entity);
@@ -1459,12 +1530,11 @@ static void handle_secondary_fire(
                 g_held_max_pull   = wi.max_pull;
                 g_ragdoll_recheck_cd = 0.65f;
                 vise::game::Entity ent(inv, g_held_entity);
-                // Preserve exact pitch & roll so upside-down cars stay upside-down when picked up!
                 vise::Vec3 orig_rot = ent.rotation_rad();
                 g_held_orig_pitch    = orig_rot.x;
                 g_held_orig_roll     = orig_rot.y;
                 g_held_cur_yaw       = orig_rot.z;
-                g_held_rel_yaw       = orig_rot.z - cam.cam_rot_rad().z;
+                g_held_rel_yaw       = orig_rot.z - g_fp_yaw;
                 g_held_smooth_target = ent.coords();
                 g_held_have_smooth   = true;
                 ent.set_has_gravity(false);
@@ -1472,7 +1542,7 @@ static void handle_secondary_fire(
                     force_ped_ragdoll_for_gravgun(inv, g_held_entity, player_ped, 7000, 14000);
                 }
                 push_bridge_cmd(G6HL2_CMD_GRAVGUN_HOLD, 1, wi.weight_cls);
-                cam.shake_gameplay(vise::game::Camera::kShakeHand, 0.22f);
+                if (g_super_gravgun) push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_SUPER_ZAP, 0);
             } else {
                 push_bridge_cmd(G6HL2_CMD_GRAVGUN_DRYFIRE, 1, 0);
             }
@@ -1915,6 +1985,19 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
     }
     g_prev_n = nkey;
 
+    // G key: Toggle Blue Super Gravity Gun (higher lifting capacity & throw strength!)
+    bool gkey = fg && !g_console_open && key_down('G');
+    if (gkey && !g_prev_g && g_hl2_active) {
+        g_super_gravgun = !g_super_gravgun;
+        if (g_held_entity.valid()) release_gravgun_entity(inv, ped.handle(), false, {});
+        g_current_weapon = G6HL2_WEP_PHYSCANNON;
+        g_pending_weapon = G6HL2_WEP_PHYSCANNON;
+        g_menu_open = false;
+        push_bridge_cmd(G6HL2_CMD_SET_SUPER_GRAVGUN, g_super_gravgun ? 1 : 0, 0);
+        show_banner(g_super_gravgun ? "SUPER GRAVITY GUN: ON" : "SUPER GRAVITY GUN: OFF", 1.8f);
+    }
+    g_prev_g = gkey;
+
     // F key: allow GTA VI door opening / vehicle entry smoothly without teleporting ped back!
     bool fkey = fg && !g_console_open && key_down('F');
     if (fkey && !g_prev_fkey && g_hl2_active && !g_noclip) {
@@ -1952,6 +2035,10 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
 
     const bool ped_valid  = ped.valid() && ped.exists();
     const bool is_paused  = clock.is_paused() || menu_open != 0 || anim.is_cutscene_playing();
+    // Auto-close HL2 console if pause menu / cutscene opens (so it NEVER gets stuck over the menu!)
+    if (is_paused || !fg) {
+        g_console_open = false;
+    }
     const bool in_vehicle   = ped_valid && inv.call<bool>(vise::natives::PED::IS_PED_IN_ANY_VEHICLE, ped.handle(), false);
     const bool entering_veh = ped_valid && inv.call<bool>(vise::natives::PED::IS_PED_GETTING_INTO_A_VEHICLE, ped.handle());
     const bool door_busy    = entering_veh || (g_door_interact_t > 0.0f);
@@ -2003,6 +2090,26 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
             for (uint32_t h : kBlockedControls) {
                 (void)inv.invoke_void(vise::natives::PAD::DISABLE_CONTROL_ACTION, int32_t{0}, h, false);
             }
+            if (g_console_open) {
+                // Also block GTA VI phone, D-pad UI, and pause/cancel keys while typing in HL2 console!
+                static constexpr uint32_t kConsoleExtraBlock[] = {
+                    0x670B9F46u, // INPUT_PHONE
+                    0x6319DB71u, // INPUT_FRONTEND_UP / DpadUp (Jason's phone!)
+                    0x05CA7C52u, // INPUT_FRONTEND_DOWN
+                    0xA65EBAB4u, // INPUT_FRONTEND_LEFT
+                    0xDEB34313u, // INPUT_FRONTEND_RIGHT
+                    0x156F7119u, // INPUT_FRONTEND_CANCEL (Backspace / B)
+                    0xC7B5340Au, // INPUT_FRONTEND_ACCEPT
+                    0xD82E0BD2u, // INPUT_FRONTEND_PAUSE
+                    0x4A903C11u, // INPUT_FRONTEND_PAUSE_ALTERNATE
+                    0xCEFD9220u, // INPUT_ENTER (F)
+                    0x760A9C6Fu, // INPUT_INTERACT_OPTION1
+                    0xE3BF959Bu  // INPUT_INTERACT_OPTION2
+                };
+                for (uint32_t h : kConsoleExtraBlock) {
+                    (void)inv.invoke_void(vise::natives::PAD::DISABLE_CONTROL_ACTION, int32_t{0}, h, false);
+                }
+            }
         } else {
             // While opening a door / entering vehicle on F, still block GTA weapon wheel/draw so GTA gun HUD never pops up!
             static constexpr uint32_t kCombatOnly[] = {
@@ -2034,10 +2141,36 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
         ped.set_can_ragdoll(false);
         g_ped_hidden_by_us = true;
 
-        // 3. Rock-Solid Half-Life 2 First-Person Camera (ZERO Jason idle head-bob, ZERO left/right sway, roll=0!)
-        //    Uses gameplay cam mouse rotation (pitch/yaw) locked directly onto our smooth Source physics eye position!
-        vise::Vec3 cam_rot = cam.cam_rot_rad();
-        cam_rot.y = 0.0f; // Force zero roll -> eliminates left-right head tilt from Jason's idle animation!
+        // 3. 100% Rock-Solid 1:1 Raw-Mouse HL2 First-Person Camera (ZERO Jason idle bob, ZERO sway, roll=0!)
+        //    Consumes raw WM_INPUT mouse_dx/mouse_dy from hl2-bridge.exe so Jason's head animation NEVER touches the camera!
+        int32_t raw_dx = 0, raw_dy = 0;
+        if (g_shm) {
+            raw_dx = InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_shm->mouse_dx), 0);
+            raw_dy = InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_shm->mouse_dy), 0);
+        }
+        const bool bridge_alive = (g_shm != nullptr) && ((g_shm->bridge_flags & G6HL2_BRIDGE_FLAG_ALIVE) != 0);
+        if (!g_fp_rot_init) {
+            vise::Vec3 init_rot = cam.cam_rot_rad();
+            g_fp_pitch = std::clamp(init_rot.x, -1.48f, 1.48f);
+            g_fp_yaw   = init_rot.z;
+            g_fp_rot_init = true;
+        }
+        if (bridge_alive) {
+            if (!g_console_open && !door_busy) {
+                const float zoom_scale = g_crossbow_zoomed ? 0.30f : 1.0f;
+                const float rad_per_count = 0.000383972f * g_mouse_sens * zoom_scale; // Source m_yaw 0.022 deg/count!
+                g_fp_yaw   -= static_cast<float>(raw_dx) * rad_per_count;
+                g_fp_pitch  = std::clamp(g_fp_pitch - static_cast<float>(raw_dy) * rad_per_count, -1.48f, 1.48f);
+                while (g_fp_yaw >  3.14159265f) g_fp_yaw -= 6.2831853f;
+                while (g_fp_yaw < -3.14159265f) g_fp_yaw += 6.2831853f;
+            }
+        } else {
+            vise::Vec3 fallback_rot = cam.cam_rot_rad();
+            g_fp_pitch = std::clamp(fallback_rot.x, -1.48f, 1.48f);
+            g_fp_yaw   = fallback_rot.z;
+        }
+
+        vise::Vec3 cam_rot{g_fp_pitch, 0.0f, g_fp_yaw};
         vise::Vec3 cam_fwd = vise::game::rot_rad_to_forward(cam_rot);
         vise::Vec3 world_up{0.0f, 0.0f, 1.0f};
         vise::Vec3 cam_right = vec_norm({cam_fwd.y * world_up.z - cam_fwd.z * world_up.y,
@@ -2047,20 +2180,19 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
                                       cam_right.z * cam_fwd.x - cam_right.x * cam_fwd.z,
                                       cam_right.x * cam_fwd.y - cam_right.y * cam_fwd.x});
 
-        // Compute clean rock-steady eye height directly from Source movement position (zero ped skeleton jitter!)
         auto ped_base = g_move.state.initialized
             ? vise::Vec3{g_move.pos_m().x, g_move.pos_m().y, g_move.pos_m().z}
             : ped.coords();
         float eye_off = 0.28f + 0.36f * std::clamp((g_move.state.cur_foot_off - 0.62f) / 0.38f, 0.0f, 1.0f);
         vise::Vec3 cam_pos = {ped_base.x, ped_base.y, ped_base.z + eye_off};
 
-        // Keep dedicated rock-steady HL2 script camera active while on foot (hand back cleanly on door F / vehicle / pause)
         if (!door_busy) {
             if (g_fp_cam == 0) {
                 g_fp_cam = cam.create_camera_with_params(
                     vise::game::Camera::kCamDefaultAnimated, cam_pos, cam_rot,
                     g_crossbow_zoomed ? 20.0f : g_hl2_fov, true, 2);
                 if (g_fp_cam != 0) {
+                    cam.set_active(g_fp_cam, true);
                     cam.render_script_cams(true, false, 0);
                 }
             }
@@ -2143,10 +2275,13 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
                 12.0f + g_muzzle_str * 10.0f,
                 g_muzzle_str * 14.0f);
         } else if (g_current_weapon == G6HL2_WEP_PHYSCANNON) {
-            // Subtle continuous real world light from classic orange Gravity Gun core
             float glow = g_held_entity.valid() ? 5.2f : 2.0f;
             float rng  = g_held_entity.valid() ? 8.5f : 4.8f;
-            draw_world_point_light(inv, muzzle_world, 255, 148, 30, rng, glow);
+            if (g_super_gravgun) {
+                draw_world_point_light(inv, muzzle_world, 55, 195, 255, rng + 1.5f, glow * 1.2f);
+            } else {
+                draw_world_point_light(inv, muzzle_world, 255, 148, 30, rng, glow);
+            }
         }
         if (!g_console_open) {
             for (int b = 0; b < kBucketCount; ++b) {
@@ -2649,6 +2784,7 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
     }
 
     if (g_crossbow_zoomed) host_flags |= G6HL2_HOST_FLAG_ZOOMED;
+    if (g_super_gravgun)   host_flags |= G6HL2_HOST_FLAG_SUPER_GRAVGUN;
 
     // Publish state to hl2-bridge.exe
     if (g_shm) {
@@ -2916,41 +3052,54 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* draw) {
         draw_hl2_text(draw, W - 18.0f, 72.0f, p3, 14.0f, VISE_TEXT_WEIGHT_REGULAR, 1.0f, 1.0f, 1.0f, 0.92f, VISE_TEXT_ALIGN_RIGHT);
     }
 
-    // 6. Authentic Half-Life 2 Source VGUI Developer Console (~ key!)
+    // 6. Authentic Valve Source VGUI Half-Life 2 Developer Console (~ key; clickable [X] & [Submit]!)
     if (hs.console_open) {
         const float cw = std::min(720.0f, W * 0.56f);
         const float ch = 390.0f;
         const float cx0 = (W - cw) * 0.5f;
         const float cy0 = 42.0f;
 
-        // VGUI translucent slate window + crisp border
-        draw->draw_rect(draw->ctx, cx0, cy0, cw, ch, 0.22f, 0.24f, 0.22f, 0.88f, 4.0f);
+        // Authentic Valve Source olive-slate VGUI body (#4C5844 outer, #3E4637 panel, #282E22 recessed log)
+        draw->draw_rect(draw->ctx, cx0, cy0, cw, ch, 0.29f, 0.33f, 0.26f, 0.94f, 2.0f);
         if (draw->draw_rect_outline) {
-            draw->draw_rect_outline(draw->ctx, cx0, cy0, cw, ch, 0.55f, 0.58f, 0.54f, 0.85f, 4.0f, 1.5f);
+            draw->draw_rect_outline(draw->ctx, cx0, cy0, cw, ch, 0.58f, 0.62f, 0.55f, 0.90f, 2.0f, 1.5f);
         }
-        // Title bar
-        draw->draw_rect(draw->ctx, cx0 + 1.0f, cy0 + 1.0f, cw - 2.0f, 26.0f, 0.16f, 0.18f, 0.16f, 0.94f, 3.0f);
-        draw_hl2_text(draw, cx0 + 10.0f, cy0 + 5.0f, "Console", 14.0f, VISE_TEXT_WEIGHT_BOLD, 0.90f, 0.92f, 0.88f, 0.98f, VISE_TEXT_ALIGN_LEFT);
-        draw_hl2_text(draw, cx0 + cw - 10.0f, cy0 + 6.0f, "[~ / Esc]", 12.0f, VISE_TEXT_WEIGHT_REGULAR, 0.65f, 0.68f, 0.64f, 0.85f, VISE_TEXT_ALIGN_RIGHT);
+        // Title bar + clickable [X] close button
+        draw->draw_rect(draw->ctx, cx0 + 2.0f, cy0 + 2.0f, cw - 4.0f, 24.0f, 0.23f, 0.27f, 0.21f, 0.96f, 1.0f);
+        draw_hl2_text(draw, cx0 + 10.0f, cy0 + 5.0f, "Console", 13.5f, VISE_TEXT_WEIGHT_BOLD, 0.92f, 0.94f, 0.88f, 0.98f, VISE_TEXT_ALIGN_LEFT);
 
-        // Log area
+        // Clickable [X] button (top right)
+        draw->draw_rect(draw->ctx, cx0 + cw - 26.0f, cy0 + 4.0f, 20.0f, 18.0f, 0.34f, 0.38f, 0.31f, 0.96f, 1.0f);
+        if (draw->draw_rect_outline) {
+            draw->draw_rect_outline(draw->ctx, cx0 + cw - 26.0f, cy0 + 4.0f, 20.0f, 18.0f, 0.62f, 0.66f, 0.58f, 0.85f, 1.0f, 1.0f);
+        }
+        draw_hl2_text(draw, cx0 + cw - 16.0f, cy0 + 5.0f, "X", 12.5f, VISE_TEXT_WEIGHT_BOLD, 0.94f, 0.94f, 0.90f, 0.98f, VISE_TEXT_ALIGN_CENTER);
+
+        // Recessed log box + VGUI scrollbar track on right
         const float lx = cx0 + 10.0f, ly = cy0 + 34.0f, lw = cw - 20.0f, lh = ch - 82.0f;
-        draw->draw_rect(draw->ctx, lx, ly, lw, lh, 0.08f, 0.09f, 0.08f, 0.92f, 2.0f);
+        draw->draw_rect(draw->ctx, lx, ly, lw - 16.0f, lh, 0.14f, 0.16f, 0.13f, 0.96f, 1.0f);
+        if (draw->draw_rect_outline) {
+            draw->draw_rect_outline(draw->ctx, lx, ly, lw - 16.0f, lh, 0.10f, 0.11f, 0.09f, 0.95f, 1.0f, 1.0f);
+        }
+        // VGUI scrollbar track & thumb
+        draw->draw_rect(draw->ctx, lx + lw - 14.0f, ly, 14.0f, lh, 0.22f, 0.25f, 0.20f, 0.95f, 1.0f);
+        draw->draw_rect(draw->ctx, lx + lw - 13.0f, ly + lh - 46.0f, 12.0f, 44.0f, 0.38f, 0.42f, 0.35f, 0.96f, 1.0f);
+
         for (int i = 0; i < hs.con_line_count; ++i) {
             const char* ln = hs.con_lines[i];
-            float r = 0.84f, g = 0.86f, b = 0.82f;
-            if (ln[0] == ']') { r = 0.95f; g = 0.78f; b = 0.28f; }
-            else if (std::strncmp(ln, "Can't", 5) == 0 || std::strncmp(ln, "Unknown", 7) == 0) { r = 0.96f; g = 0.42f; b = 0.35f; }
+            float r = 0.85f, g = 0.87f, b = 0.82f;
+            if (ln[0] == ']') { r = 0.95f; g = 0.82f; b = 0.38f; }
+            else if (std::strncmp(ln, "Can't", 5) == 0 || std::strncmp(ln, "Unknown", 7) == 0) { r = 0.96f; g = 0.45f; b = 0.38f; }
             draw_hl2_text(draw, lx + 8.0f, ly + 6.0f + static_cast<float>(i) * 18.5f, ln, 13.5f,
-                          VISE_TEXT_WEIGHT_REGULAR, r, g, b, 0.95f, VISE_TEXT_ALIGN_LEFT);
+                          VISE_TEXT_WEIGHT_REGULAR, r, g, b, 0.96f, VISE_TEXT_ALIGN_LEFT);
         }
 
-        // Input box + Submit button
+        // Recessed input field + classic bevelled [Submit] button
         const float iy = cy0 + ch - 38.0f;
         const float iw = lw - 86.0f;
-        draw->draw_rect(draw->ctx, lx, iy, iw, 28.0f, 0.06f, 0.07f, 0.06f, 0.96f, 2.0f);
+        draw->draw_rect(draw->ctx, lx, iy, iw, 28.0f, 0.14f, 0.16f, 0.13f, 0.98f, 1.0f);
         if (draw->draw_rect_outline) {
-            draw->draw_rect_outline(draw->ctx, lx, iy, iw, 28.0f, 0.48f, 0.50f, 0.46f, 0.85f, 2.0f, 1.0f);
+            draw->draw_rect_outline(draw->ctx, lx, iy, iw, 28.0f, 0.46f, 0.50f, 0.43f, 0.90f, 1.0f, 1.0f);
         }
         bool blink = (std::fmod(g_hud_time, 0.8f) < 0.45f);
         char inp_disp[112];
@@ -2958,9 +3107,12 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* draw) {
         draw_hl2_text(draw, lx + 8.0f, iy + 6.0f, inp_disp, 14.0f, VISE_TEXT_WEIGHT_REGULAR,
                       0.96f, 0.96f, 0.92f, 0.98f, VISE_TEXT_ALIGN_LEFT);
 
-        draw->draw_rect(draw->ctx, lx + iw + 8.0f, iy, 78.0f, 28.0f, 0.28f, 0.30f, 0.27f, 0.94f, 2.0f);
+        draw->draw_rect(draw->ctx, lx + iw + 8.0f, iy, 78.0f, 28.0f, 0.34f, 0.38f, 0.31f, 0.96f, 1.0f);
+        if (draw->draw_rect_outline) {
+            draw->draw_rect_outline(draw->ctx, lx + iw + 8.0f, iy, 78.0f, 28.0f, 0.60f, 0.64f, 0.56f, 0.88f, 1.0f, 1.0f);
+        }
         draw_hl2_text(draw, lx + iw + 47.0f, iy + 6.0f, "Submit", 13.5f, VISE_TEXT_WEIGHT_SEMIBOLD,
-                      0.92f, 0.92f, 0.88f, 0.96f, VISE_TEXT_ALIGN_CENTER);
+                      0.92f, 0.94f, 0.88f, 0.98f, VISE_TEXT_ALIGN_CENTER);
     }
 }
 
@@ -2972,7 +3124,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         return st;
     if (g_host)
         return VISE_ERR_ALREADY_REGISTERED;
-    if (const auto st = vise::fill_info(info, "GTA6-HL2-Mashup", "2.1.1", "qb9c");
+    if (const auto st = vise::fill_info(info, "GTA6-HL2-Mashup", "2.2.0", "qb9c");
         st != VISE_OK)
         return st;
 
@@ -2987,7 +3139,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         (void)host->register_hud(host->ctx, on_hud, nullptr, &g_hud_handle);
     }
 
-    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v2.1.1 initialized");
+    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v2.2.0 initialized");
     return VISE_OK;
 }
 
@@ -3012,6 +3164,6 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
         CloseHandle(g_shm_handle);
         g_shm_handle = nullptr;
     }
-    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v2.1.1 shutdown cleanly");
+    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v2.2.0 shutdown cleanly");
     g_host = vise::Host(nullptr);
 }

@@ -60,8 +60,10 @@ typedef enum g6hl2_surface_id {
     G6HL2_SURF_SAND     = 4, // Vice Beach sand
     G6HL2_SURF_WOOD     = 5, // wood docks, planks
     G6HL2_SURF_TILE     = 6, // interiors, tile, marble
-    G6HL2_SURF_GRAVEL   = 7, // gravel, rocks
-    G6HL2_SURF_WATER    = 8  // puddles, shallow water (slosh)
+    G6HL2_SURF_GRAVEL    = 7, // gravel, rocks
+    G6HL2_SURF_WATER     = 8, // puddles, shallow water (slosh)
+    G6HL2_SURF_CHAINLINK = 9, // chainlink metal fences / gates
+    G6HL2_SURF_SIGN      = 10 // street signs / hollow metal poles
 } g6hl2_surface_id_t;
 
 typedef enum g6hl2_sfx_id {
@@ -158,7 +160,9 @@ typedef struct g6hl2_control_shm {
     uint32_t hl2_private_mb;           // live HL2 commit (MB)
     float    overlay_fps;              // live compositing FPS
     volatile int32_t wheel_steps;      // cumulative mouse wheel notches (+up, -down) while vodka focused
-    uint32_t reserved[7];
+    volatile int32_t mouse_dx;         // cumulative 1:1 Raw Mouse X delta (zero-bob HL2 FP camera!)
+    volatile int32_t mouse_dy;         // cumulative 1:1 Raw Mouse Y delta
+    uint32_t reserved[5];
 } g6hl2_control_shm_t;
 
 #ifdef __cplusplus
