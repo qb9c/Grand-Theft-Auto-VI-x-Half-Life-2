@@ -25,6 +25,7 @@ struct Vec3f {
 
 struct TraceHit {
     bool  hit = false;
+    bool  is_dynamic_entity = false; // true on props/dumpsters/vehicles -> never triggers steep-roof surf!
     float fraction = 1.0f;
     Vec3f point{};
     Vec3f normal{0.0f, 0.0f, 1.0f};
@@ -420,8 +421,9 @@ private:
                 break;
             }
 
-            // Sloped ramp / roof / cliff face (0.18 <= normal.z < 0.72): head-on -> Ramp Launch, angled/side -> SOURCE SURF!
-            if (wall.normal.z >= 0.18f) {
+            // Sloped STATIC ramp / roof / cliff face (0.22 <= normal.z < 0.72): head-on -> Ramp Launch, angled/side -> SOURCE SURF!
+            // Never surf off dynamic props/dumpsters/trash bins!
+            if (!wall.is_dynamic_entity && wall.normal.z >= 0.22f) {
                 float hspd = len_2d(state.velocity_hu);
                 float nxy = len_2d(wall.normal);
                 float uphill = -(state.velocity_hu.x * wall.normal.x + state.velocity_hu.y * wall.normal.y);
@@ -436,8 +438,8 @@ private:
                     state.pos_m.z += 0.28f;
                     state.ramp_launched = true;
                     break;
-                } else {
-                    // Authentic Source Ramp Surfing! Slide smoothly in 3D along the ramp plane!
+                } else if (hspd > 120.0f || was_surfing) {
+                    // Authentic Source Ramp Surfing on steep static roofs/ramps (never pushes you while standing still!)
                     Vec3f wn = normalize_2d(wall.normal);
                     float perp_dist = (state.pos_m.x - wall.point.x) * wn.x + (state.pos_m.y - wall.point.y) * wn.y;
                     if (perp_dist < params.player_radius) {
@@ -498,7 +500,7 @@ private:
                              state.pos_m.y + sdir.y * (params.player_radius + 0.35f),
                              fz + 0.12f};
                 TraceHit sh = col.raycast(col.ctx, s_from, s_to);
-                if (sh.hit && sh.normal.z >= 0.18f && sh.normal.z < 0.78f) {
+                if (sh.hit && !sh.is_dynamic_entity && sh.normal.z >= 0.22f && sh.normal.z < 0.72f) {
                     apply_surf_slide(sh.normal, wishdir, dt);
                     vz_m = state.velocity_hu.z * kHuToMeters;
                 }
@@ -524,6 +526,7 @@ private:
 
         // Ground detection (raycast first so roofs/bridges/interiors work, ground_z fallback)
         bool found_ground = false;
+        bool ground_is_dynamic = false;
         float g_z = 0.0f;
         Vec3f g_norm{0.0f, 0.0f, 1.0f};
 
@@ -536,6 +539,7 @@ private:
                 {state.pos_m.x, state.pos_m.y, probe_bot});
             if (gh.hit) {
                 found_ground = true;
+                ground_is_dynamic = gh.is_dynamic_entity;
                 g_z = gh.point.z;
                 g_norm = gh.normal;
             }
@@ -565,12 +569,12 @@ private:
                 const float align = (hspd > 1e-4f && nxy > 1e-4f) ? (uphill / (hspd * nxy)) : 0.0f;
                 const float into_slope = -(wishdir.x * g_norm.x + wishdir.y * g_norm.y);
 
-                // Authentic Source Surf on steep slopes (<=45 deg ramp: normal.z < 0.72)!
-                // Walkable hills (<43 deg, normal.z >= 0.72) stay normal ground without artificial speed spikes!
-                const bool steep_surf = (g_norm.z >= 0.15f && g_norm.z < 0.72f);
+                // Authentic Source Surf ONLY on steep STATIC world roofs/ramps (44..77 deg, normal.z in [0.22, 0.72))!
+                // Never surf off dumpsters, trash bins, vehicles, or dynamic props (ground_is_dynamic == true)!
+                const bool steep_surf = !ground_is_dynamic && (g_norm.z >= 0.22f && g_norm.z < 0.72f) && (hspd > 110.0f || was_surfing);
 
-                // HL2 Ramp-Launch: hitting ramp head-on uphill at high speed launches you sky-high!
-                if (g_norm.z >= 0.30f && g_norm.z < 0.97f &&
+                // HL2 Ramp-Launch: hitting static ramp head-on uphill at high speed launches you sky-high!
+                if (!ground_is_dynamic && g_norm.z >= 0.30f && g_norm.z < 0.97f &&
                     uphill > 45.0f && align > 0.55f && hspd > 250.0f) {
                     float mult = (hspd > 500.0f || state.jumped_this_tick) ? 1.75f : 1.40f;
                     float launch_vz = std::clamp((uphill / std::max(g_norm.z, 0.35f)) * mult, 240.0f, 1380.0f);
@@ -583,8 +587,8 @@ private:
                 if (steep_surf) {
                     state.pos_m.z = std::max(state.pos_m.z, g_z + state.cur_foot_off);
                     apply_surf_slide(g_norm, wishdir, dt);
-                } else if (g_norm.z >= 0.72f) {
-                    // Walkable ground / ramp / stairs
+                } else if (ground_is_dynamic || g_norm.z >= 0.72f || (g_norm.z >= 0.35f && hspd <= 110.0f)) {
+                    // Walkable ground, dumpsters/props, stairs, or standing steadily on a roof slope
                     state.pos_m.z = g_z + state.cur_foot_off;
                     state.on_ground = true;
                     state.velocity_hu.z = 0.0f;

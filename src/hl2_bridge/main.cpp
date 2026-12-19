@@ -108,7 +108,7 @@ struct alignas(16) OverlayCB {
     float proj_count;
 
     float aspect;
-    float pad1;
+    float menu_open;
     float pad2;
     float pad3;
 
@@ -149,7 +149,7 @@ cbuffer OverlayCB : register(b0) {
     float proj_count;
 
     float aspect;
-    float pad1;
+    float menu_open;
     float pad2;
     float pad3;
 
@@ -174,6 +174,8 @@ Texture2D    g_tex  : register(t0);
 SamplerState g_samp : register(s0);
 
 float evalOpaqueAlpha(float3 c) {
+    // Exclude HL2 full-screen pure-red startup/damage overlays blended over #0000FF (zero green channel)
+    if (c.r > 0.06 && c.g < 0.025 && c.b > 0.15) return 0.0;
     float maxRG = max(c.r, c.g);
     float blueExcess = c.b - maxRG;
     // Crisp matte keeps weapons 100% solid with zero blue/green fringe
@@ -198,7 +200,7 @@ float4 evalFragGrenade(float2 uv, float asp, float4 p4, float4 info) {
 
     float4 res = float4(0.0, 0.0, 0.0, 0.0);
 
-    // Subtle glowing red HL2 grenade flight trail
+    // Glowing red HL2 grenade flight trail (extends into world-projected ribbon)
     float2 aP = uv * float2(asp, 1.0);
     float2 aC = center * float2(asp, 1.0);
     float2 aT = tail * float2(asp, 1.0);
@@ -206,10 +208,10 @@ float4 evalFragGrenade(float2 uv, float asp, float4 p4, float4 info) {
     if (tailLen > 0.002) {
         float tSeg = 0.0;
         float dSeg = segDist(aP, aT, aC, tSeg);
-        float trailW = R * lerp(0.14, 0.38, tSeg);
-        float tr = exp(-pow(dSeg / max(trailW, 0.0008), 2.0)) * tSeg * 0.52;
-        res.rgb += float3(1.0, 0.14, 0.08) * tr;
-        res.a    = max(res.a, tr * 0.65);
+        float trailW = R * lerp(0.18, 0.52, tSeg);
+        float tr = exp(-pow(dSeg / max(trailW, 0.0010), 2.0)) * tSeg * 0.78;
+        res.rgb += float3(1.0, 0.12, 0.06) * tr;
+        res.a    = max(res.a, tr * 0.82);
     }
 
     float2 dRaw = (aP - aC) / R;
@@ -373,7 +375,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
     float maxRG = max(c0.r, c0.g);
 
     bool inCrosshair = (abs(uv.x - 0.5) < 0.055 && abs(uv.y - 0.5) < 0.065);
-    bool inTopMenu   = (uv.y < 0.26);
+    bool inTopMenu   = (menu_open > 0.5) && (uv.y < 0.26);
     bool inBottomHud = (uv.y > 0.83 && (uv.x < 0.30 || uv.x > 0.68));
     bool inHudRegion = (inCrosshair || inTopMenu || inBottomHud);
 
@@ -424,12 +426,12 @@ float4 PSMain(VSOut i) : SV_TARGET {
     bool isHudGlyph   = inHudRegion && (maxRG > 0.08) && (c0.r >= c0.g * 0.75);
     bool isCyanSprite = (is_super_grav > 0.5 && c0.g > c0.r * 1.10 && c0.g > 0.10);
 
-    // Real HL2 muzzle flashes & Orange Gravity Gun prong arcs are distinctly warm (R > G) or blazing hot core!
-    // Neutral grey Pistol/.357 gunsmoke & weapon AA edges have R ~= G -> NEVER tinted yellow-green!
+    // Real HL2 muzzle flashes & Orange Gravity Gun prong arcs are warm orange/gold (R > G AND G > 0.055) or hot core!
+    // Pure-red HL2 full-screen damage tint (R > 0.05, G ~= 0) & neutral grey smoke are excluded cleanly!
     float rgRatio     = (c0.g > 0.002) ? (c0.r / c0.g) : 2.0;
     bool  isHotCore   = (min(c0.r, c0.g) > 0.54);
-    bool  isWarmFlash = (c0.r > 0.15 && rgRatio > 1.16) || isHotCore;
-    bool  isGravArc   = (is_gravgun > 0.5) && ((c0.r > 0.08 && rgRatio > 1.10) || isHotCore);
+    bool  isWarmFlash = (c0.r > 0.16 && c0.g > 0.055 && rgRatio > 1.16) || isHotCore;
+    bool  isGravArc   = (is_gravgun > 0.5) && ((c0.r > 0.10 && c0.g > 0.045 && rgRatio > 1.10) || isHotCore);
     bool  isWarmSprite = (isWarmFlash || isGravArc);
 
     float3 pmWeapon = saturate(wCol) * opA;
@@ -475,22 +477,25 @@ float4 PSMain(VSOut i) : SV_TARGET {
     float4 outCol = float4(saturate(pmRgb), saturate(finalA));
 
     // Composite 3D-shaded HL2 Frag Grenades & AR2 Combine Energy Balls BEHIND viewmodel hands & HUD!
-    int pCnt = (int)(proj_count + 0.5);
-    [loop]
-    for (int pi = 0; pi < 8; ++pi) {
-        if (pi >= pCnt) break;
-        float kind = proj_info[pi].x;
-        float4 pCol = float4(0.0, 0.0, 0.0, 0.0);
-        if (kind > 0.5 && kind < 1.5) {
-            pCol = evalFragGrenade(uv, aspect, proj_pos[pi], proj_info[pi]);
-        } else if (kind > 1.5 && kind < 2.5) {
-            pCol = evalAr2Ball(uv, aspect, proj_pos[pi], proj_info[pi]);
-        }
-        if (pCol.a > 0.002) {
-            // Draw behind solid viewmodel arms (1 - outCol.a) so gun naturally occludes projectiles!
-            float invFront = 1.0 - outCol.a;
-            outCol.rgb = saturate(outCol.rgb + pCol.rgb * pCol.a * invFront);
-            outCol.a   = saturate(outCol.a + pCol.a * invFront);
+    [branch]
+    if (proj_count > 0.5) {
+        int pCnt = (int)(proj_count + 0.5);
+        [loop]
+        for (int pi = 0; pi < 8; ++pi) {
+            if (pi >= pCnt) break;
+            float kind = proj_info[pi].x;
+            float4 pCol = float4(0.0, 0.0, 0.0, 0.0);
+            if (kind > 0.5 && kind < 1.5) {
+                pCol = evalFragGrenade(uv, aspect, proj_pos[pi], proj_info[pi]);
+            } else if (kind > 1.5 && kind < 2.5) {
+                pCol = evalAr2Ball(uv, aspect, proj_pos[pi], proj_info[pi]);
+            }
+            if (pCol.a > 0.002) {
+                // Draw behind solid viewmodel arms (1 - outCol.a) so gun naturally occludes projectiles!
+                float invFront = 1.0 - outCol.a;
+                outCol.rgb = saturate(outCol.rgb + pCol.rgb * pCol.a * invFront);
+                outCol.a   = saturate(outCol.a + pCol.a * invFront);
+            }
         }
     }
 
@@ -712,6 +717,213 @@ static void disable_ecoqos(HANDLE proc) {
     SetProcessInformation(proc, ProcessPowerThrottling, &pts, sizeof(pts));
 }
 
+static void set_gpu_priority(HANDLE proc, int priority_class) {
+    // Raise WDDM GPU scheduling priority so tiny 0.2ms HL2 viewmodel frames are never starved by GTA VI / NVENC!
+    // Values: 3 = D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL, 4 = HIGH
+    using PfnSetGpuPrio = LONG (WINAPI*)(HANDLE, int);
+    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+    if (!gdi) gdi = LoadLibraryW(L"gdi32.dll");
+    if (!gdi) return;
+    auto fn = reinterpret_cast<PfnSetGpuPrio>(GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass"));
+    if (fn) {
+        fn(proc, priority_class);
+    }
+}
+
+// Plays real HL2 RPG rocket loop (sound/weapons/rpg/rocket1.wav) read at runtime from the user's own VPK,
+// with smooth real-time distance attenuation via WinMM waveOut!
+class RpgAudioPlayer {
+public:
+    bool init(const fs::path& hl2_dir) {
+        std::vector<uint8_t> wav;
+        // 1. Loose file fallback if extracted
+        fs::path loose = hl2_dir / L"hl2" / L"sound" / L"weapons" / L"rpg" / L"rocket1.wav";
+        if (read_whole_file(loose, wav) && parse_wav(wav)) {
+            loaded_ = true;
+            return true;
+        }
+        // 2. Read directly from local Steam HL2 VPK archive (zero bundled assets!)
+        if (extract_from_vpk(hl2_dir / L"hl2", "hl2_sound_misc", "wav", "sound/weapons/rpg", "rocket1", wav) &&
+            parse_wav(wav)) {
+            loaded_ = true;
+            std::printf("[hl2-bridge] Loaded RPG rocket loop from local HL2 VPK (%zu bytes PCM)\n", pcm_.size());
+            return true;
+        }
+        return false;
+    }
+
+    void update(float vol) {
+        if (!loaded_) return;
+        float clamped = std::clamp(vol, 0.0f, 1.0f);
+        if (clamped > 0.01f) {
+            if (!playing_) {
+                if (!start_loop()) return;
+            }
+            // Scale smoothly and pack stereo 16-bit volume for waveOutSetVolume
+            uint32_t v16 = static_cast<uint32_t>(std::clamp(clamped * 0.72f, 0.0f, 1.0f) * 65535.0f);
+            if (std::abs(static_cast<int>(v16) - static_cast<int>(last_v16_)) >= 128) {
+                last_v16_ = v16;
+                waveOutSetVolume(hwo_, v16 | (v16 << 16));
+            }
+        } else if (playing_) {
+            stop();
+        }
+    }
+
+    void stop() {
+        if (playing_ && hwo_) {
+            waveOutReset(hwo_);
+            waveOutUnprepareHeader(hwo_, &hdr_, sizeof(hdr_));
+            waveOutClose(hwo_);
+            hwo_ = nullptr;
+            playing_ = false;
+            last_v16_ = 0xFFFFFFFFu;
+        }
+    }
+
+    ~RpgAudioPlayer() { stop(); }
+
+private:
+    static bool read_whole_file(const fs::path& p, std::vector<uint8_t>& out) {
+        std::ifstream f(p, std::ios::binary | std::ios::ate);
+        if (!f) return false;
+        auto sz = f.tellg();
+        if (sz <= 0 || sz > 4 * 1024 * 1024) return false;
+        out.resize(static_cast<size_t>(sz));
+        f.seekg(0);
+        return static_cast<bool>(f.read(reinterpret_cast<char*>(out.data()), sz));
+    }
+
+    static bool read_cstr(std::ifstream& f, std::string& out) {
+        out.clear();
+        char c = 0;
+        while (f.get(c)) {
+            if (c == '\0') return true;
+            out.push_back(c);
+            if (out.size() > 512) return false;
+        }
+        return false;
+    }
+
+    static bool extract_from_vpk(const fs::path& base_dir, const std::string& prefix,
+                                 const char* want_ext, const char* want_path, const char* want_name,
+                                 std::vector<uint8_t>& out) {
+        fs::path dir_path = base_dir / (prefix + "_dir.vpk");
+        std::ifstream f(dir_path, std::ios::binary);
+        if (!f) return false;
+
+        uint32_t sig = 0, ver = 0, tree_sz = 0;
+        f.read(reinterpret_cast<char*>(&sig), 4);
+        f.read(reinterpret_cast<char*>(&ver), 4);
+        f.read(reinterpret_cast<char*>(&tree_sz), 4);
+        if (!f || sig != 0x55aa1234u || (ver != 1u && ver != 2u)) return false;
+
+        uint32_t hdr_sz = (ver == 2u) ? 28u : 12u;
+        f.seekg(hdr_sz);
+
+        std::string ext, path, name;
+        while (read_cstr(f, ext) && !ext.empty()) {
+            while (read_cstr(f, path) && !path.empty()) {
+                while (read_cstr(f, name) && !name.empty()) {
+                    uint32_t crc = 0, off = 0, len = 0;
+                    uint16_t preload = 0, arch = 0, term = 0;
+                    f.read(reinterpret_cast<char*>(&crc), 4);
+                    f.read(reinterpret_cast<char*>(&preload), 2);
+                    f.read(reinterpret_cast<char*>(&arch), 2);
+                    f.read(reinterpret_cast<char*>(&off), 4);
+                    f.read(reinterpret_cast<char*>(&len), 4);
+                    f.read(reinterpret_cast<char*>(&term), 2);
+                    if (!f || term != 0xFFFFu) return false;
+
+                    if (ext == want_ext && path == want_path && name == want_name) {
+                        out.resize(preload + len);
+                        if (preload > 0) {
+                            f.read(reinterpret_cast<char*>(out.data()), preload);
+                        }
+                        if (len > 0) {
+                            if (arch == 0x7FFFu) {
+                                f.seekg(static_cast<std::streamoff>(hdr_sz + tree_sz + off));
+                                f.read(reinterpret_cast<char*>(out.data() + preload), len);
+                            } else {
+                                char abuf[32];
+                                std::snprintf(abuf, sizeof(abuf), "_%03u.vpk", static_cast<unsigned>(arch));
+                                std::ifstream af(base_dir / (prefix + abuf), std::ios::binary);
+                                if (!af) return false;
+                                af.seekg(static_cast<std::streamoff>(off));
+                                af.read(reinterpret_cast<char*>(out.data() + preload), len);
+                                if (!af) return false;
+                            }
+                        }
+                        return !out.empty();
+                    }
+                    if (preload > 0) {
+                        f.seekg(preload, std::ios::cur);
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    bool parse_wav(const std::vector<uint8_t>& wav) {
+        if (wav.size() < 44) return false;
+        if (std::memcmp(wav.data(), "RIFF", 4) != 0 || std::memcmp(wav.data() + 8, "WAVE", 4) != 0) return false;
+
+        bool got_fmt = false, got_data = false;
+        std::memset(&wfx_, 0, sizeof(wfx_));
+        size_t pos = 12;
+        while (pos + 8 <= wav.size()) {
+            uint32_t csz = 0;
+            std::memcpy(&csz, wav.data() + pos + 4, 4);
+            if (pos + 8 + csz > wav.size()) break;
+            if (std::memcmp(wav.data() + pos, "fmt ", 4) == 0 && csz >= 16) {
+                std::memcpy(&wfx_, wav.data() + pos + 8, std::min<size_t>(csz, sizeof(WAVEFORMATEX)));
+                wfx_.cbSize = 0;
+                got_fmt = (wfx_.wFormatTag == WAVE_FORMAT_PCM);
+            } else if (std::memcmp(wav.data() + pos, "data", 4) == 0 && csz > 0) {
+                pcm_.assign(wav.begin() + pos + 8, wav.begin() + pos + 8 + csz);
+                got_data = true;
+            }
+            pos += 8 + csz + (csz & 1u);
+        }
+        return got_fmt && got_data && !pcm_.empty();
+    }
+
+    bool start_loop() {
+        if (waveOutOpen(&hwo_, WAVE_MAPPER, &wfx_, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
+            hwo_ = nullptr;
+            return false;
+        }
+        std::memset(&hdr_, 0, sizeof(hdr_));
+        hdr_.lpData = reinterpret_cast<LPSTR>(pcm_.data());
+        hdr_.dwBufferLength = static_cast<DWORD>(pcm_.size());
+        hdr_.dwFlags = WHDR_BEGINLOOP | WHDR_ENDLOOP;
+        hdr_.dwLoops = 0xFFFFFFFFu;
+        if (waveOutPrepareHeader(hwo_, &hdr_, sizeof(hdr_)) != MMSYSERR_NOERROR) {
+            waveOutClose(hwo_);
+            hwo_ = nullptr;
+            return false;
+        }
+        if (waveOutWrite(hwo_, &hdr_, sizeof(hdr_)) != MMSYSERR_NOERROR) {
+            waveOutUnprepareHeader(hwo_, &hdr_, sizeof(hdr_));
+            waveOutClose(hwo_);
+            hwo_ = nullptr;
+            return false;
+        }
+        playing_ = true;
+        last_v16_ = 0xFFFFFFFFu;
+        return true;
+    }
+
+    bool loaded_ = false;
+    bool playing_ = false;
+    uint32_t last_v16_ = 0xFFFFFFFFu;
+    WAVEFORMATEX wfx_{};
+    std::vector<uint8_t> pcm_;
+    HWAVEOUT hwo_ = nullptr;
+    WAVEHDR hdr_{};
+};
+
 static bool wait_for_console_marker(const fs::path& hl2_dir, const std::string& marker, int timeout_ms) {
     fs::path clog = hl2_dir / L"hl2" / L"console.log";
     int waited = 0;
@@ -767,21 +979,22 @@ static bool launch_hl2(BridgeState& st) {
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_SHOWNOACTIVATE;
 
-    // ABOVE_NORMAL on hl2.exe ONLY (uses <2% of 1 core on 5600X) + EcoQoS OFF -> silky 60 FPS weapon draw & fire!
-    // hl2-bridge.exe stays NORMAL so GTA VI mouse input & FPS stay completely unaffected!
+    // HIGH CPU + HIGH WDDM GPU priority on hl2.exe ONLY (uses <2% of 1 core & <0.3ms GPU) -> silky 60-120 FPS even during NVENC recording!
+    // hl2-bridge.exe stays NORMAL CPU so GTA VI mouse input & FPS stay completely unaffected!
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
-                        ABOVE_NORMAL_PRIORITY_CLASS, nullptr, st.hl2_dir.c_str(), &si, &pi)) {
+                        HIGH_PRIORITY_CLASS, nullptr, st.hl2_dir.c_str(), &si, &pi)) {
         std::fprintf(stderr, "[hl2-bridge] CreateProcessW(hl2.exe) failed: %lu\n", GetLastError());
         return false;
     }
 
     disable_ecoqos(pi.hProcess);
+    set_gpu_priority(pi.hProcess, 4); // D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH
     if (st.job) AssignProcessToJobObject(st.job, pi.hProcess);
     CloseHandle(pi.hThread);
     st.hl2_proc = pi.hProcess;
     st.hl2_pid = pi.dwProcessId;
-    std::printf("[hl2-bridge] Launched hl2.exe PID=%lu (1280x720, EcoQoS OFF, smooth 60 FPS)\n", st.hl2_pid);
+    std::printf("[hl2-bridge] Launched hl2.exe PID=%lu (1280x720, HIGH GPU/CPU prio, EcoQoS OFF)\n", st.hl2_pid);
 
     for (int i = 0; i < 100 && g_running; ++i) {
         Sleep(100);
@@ -972,15 +1185,20 @@ public:
 
         // Skip redundant GPU shader + Present when HL2 hasn't produced a new frame and overlay state didn't change!
         // Cuts overlay GPU/DWM load from ~500 Present/s down to <=60 Present/s -> higher GTA VI FPS & silky mouse!
+        // Present immediately on every new WGC frame from hl2.exe; NEVER spin-present on muzzle_str/laser_on
+        // (avoids starving hl2.exe D3D9 Present queue during gunfire, keeping hands locked at smooth 60 FPS!).
         const bool vis_now = (cb.visible > 0.5f);
         const bool zoom_now = (cb.zoomed > 0.5f);
-        const bool dynamic_fx = vis_now && (cb.laser_on > 0.5f || cb.muzzle_str > 0.02f || cb.grav_flash > 0.02f || cb.proj_count > 0.5f || last_proj_had_);
-        if (!got_new_frame && !dynamic_fx && vis_now == last_vis_ && zoom_now == last_zoom_) {
+        const bool has_projs = vis_now && (cb.proj_count > 0.5f || last_proj_had_);
+        auto now_tp = std::chrono::steady_clock::now();
+        bool proj_due = has_projs && (std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - last_present_tp_).count() >= 15);
+        if (!got_new_frame && !proj_due && vis_now == last_vis_ && zoom_now == last_zoom_) {
             return has_capture_;
         }
         last_vis_ = vis_now;
         last_zoom_ = zoom_now;
         last_proj_had_ = (cb.proj_count > 0.5f);
+        last_present_tp_ = now_tp;
 
         cb.inv_w = (cap_w_ > 0) ? (1.0f / static_cast<float>(cap_w_)) : (1.0f / 1280.0f);
         cb.inv_h = (cap_h_ > 0) ? (1.0f / static_cast<float>(cap_h_)) : (1.0f / 720.0f);
@@ -1074,7 +1292,7 @@ private:
             frame_pool_ = winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
                 winrt_dev,
                 winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
+                3,
                 sz);
             session_ = frame_pool_.CreateCaptureSession(item);
             try { session_.IsBorderRequired(false); } catch (...) {}
@@ -1096,6 +1314,7 @@ private:
     bool last_vis_ = false;
     bool last_zoom_ = false;
     bool last_proj_had_ = false;
+    std::chrono::steady_clock::time_point last_present_tp_{};
 
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> ctx_;
@@ -1165,15 +1384,18 @@ static void process_host_commands(BridgeState& st) {
             break;
         }
         case G6HL2_CMD_IMPULSE_101:
-            batch += "sv_cheats 1\ngive item_suit\nimpulse 101\nr_drawviewmodel 1\n";
+            batch += "sv_cheats 1\ngive item_suit\nimpulse 101\nent_fire player sethealth 100\nr_drawviewmodel 1\nplayvol items/ammo_pickup.wav 0.95\n";
             break;
         case G6HL2_CMD_PRIMARY_FIRE:
             if (e.arg0) {
                 batch += "+attack\n";
                 if (e.arg1 > 0) schedule_hl2_cmd(st, e.arg1, "-attack");
                 if (st.current_weapon == G6HL2_WEP_FRAG) {
-                    schedule_hl2_cmd(st, 110, "ent_fire npc_grenade_frag Kill");
-                    schedule_hl2_cmd(st, 1150, "use weapon_frag");
+                    // HL2 frag pin-pull + throw takes ~450-650ms before spawning npc_grenade_frag -> kill across full window!
+                    schedule_hl2_cmd(st, 320,  "ent_fire npc_grenade_frag Kill");
+                    schedule_hl2_cmd(st, 620,  "ent_fire npc_grenade_frag Kill");
+                    schedule_hl2_cmd(st, 950,  "ent_fire npc_grenade_frag Kill");
+                    schedule_hl2_cmd(st, 1300, "ent_fire npc_grenade_frag Kill\nuse weapon_frag");
                 } else if (st.current_weapon == G6HL2_WEP_RPG) {
                     schedule_hl2_cmd(st, 95, "ent_fire rpg_missile Kill");
                 } else if (st.current_weapon == G6HL2_WEP_CROSSBOW) {
@@ -1192,8 +1414,10 @@ static void process_host_commands(BridgeState& st) {
                 } else if (st.current_weapon == G6HL2_WEP_AR2) {
                     schedule_hl2_cmd(st, 110, "ent_fire prop_combine_ball Kill");
                 } else if (st.current_weapon == G6HL2_WEP_FRAG) {
-                    schedule_hl2_cmd(st, 110, "ent_fire npc_grenade_frag Kill");
-                    schedule_hl2_cmd(st, 1150, "use weapon_frag");
+                    schedule_hl2_cmd(st, 320,  "ent_fire npc_grenade_frag Kill");
+                    schedule_hl2_cmd(st, 620,  "ent_fire npc_grenade_frag Kill");
+                    schedule_hl2_cmd(st, 950,  "ent_fire npc_grenade_frag Kill");
+                    schedule_hl2_cmd(st, 1300, "ent_fire npc_grenade_frag Kill\nuse weapon_frag");
                 }
             } else {
                 batch += "-attack2\n";
@@ -1248,8 +1472,11 @@ static void process_host_commands(BridgeState& st) {
         case G6HL2_CMD_HL2_CONFIRM_WEAPON:
             if (e.arg0 >= 0 && e.arg0 < G6HL2_WEP_COUNT) {
                 st.current_weapon = e.arg0;
-                batch += std::string("ent_fire g6_hold_prop Kill\nuse ") + kWeaponClasses[e.arg0] + "\ncancelselect\n";
+                batch += std::string("ent_fire g6_hold_prop Kill\nr_drawviewmodel 1\nuse ") + kWeaponClasses[e.arg0] + "\ncancelselect\n";
             }
+            break;
+        case G6HL2_CMD_SET_VIEWMODEL_VIS:
+            batch += (e.arg0 ? "r_drawviewmodel 1\n" : "r_drawviewmodel 0\n");
             break;
         case G6HL2_CMD_HL2_CANCEL_MENU:
             batch += "cancelselect\n";
@@ -1418,18 +1645,31 @@ static void process_host_commands(BridgeState& st) {
             case G6HL2_SFX_USE_OK:        wav = "common/wpn_select.wav"; break;
             case G6HL2_SFX_USE_DENY:      wav = "common/wpn_denyselect.wav"; break;
             case G6HL2_SFX_RPG_LAUNCH:
-                extra_cmd = "playvol weapons/rpg/rocketfire1.wav 0.95\nplayvol weapons/rpg/rocket1.wav 0.78\n";
+                // Launch thump in HL2; continuous distance-fading rocket1.wav roar is played live via RpgAudioPlayer!
+                extra_cmd = "playvol weapons/rpg/rocketfire1.wav 0.95\n";
+                break;
+            case G6HL2_SFX_RPG_VOL:
+                // Handled continuously with zero console latency via st.shm->rpg_rocket_vol in RpgAudioPlayer
                 break;
             case G6HL2_SFX_RPG_EXPLODE: {
                 static int re_var = 0;
                 int v = 3 + ((++re_var) % 3); // explode3..5
-                extra_cmd = "stopsound\nplayvol weapons/explode" + std::to_string(v) + ".wav 1.0\n";
+                float dvol = (e.arg1 > 0) ? std::clamp(static_cast<float>(e.arg1) / 100.0f, 0.10f, 1.0f) : 1.0f;
+                char vbuf[16];
+                std::snprintf(vbuf, sizeof(vbuf), "%.2f", dvol);
+                extra_cmd = "playvol weapons/explode" + std::to_string(v) + ".wav " + std::string(vbuf) + "\n";
                 break;
             }
+            case G6HL2_SFX_AMMO_PICKUP:
+                wav = "items/ammo_pickup.wav";
+                break;
             case G6HL2_SFX_EXPLODE: {
                 static int ex_var = 0;
                 int v = 3 + ((++ex_var) % 3);
-                wav = "weapons/explode" + std::to_string(v) + ".wav";
+                float dvol = (e.arg1 > 0) ? std::clamp(static_cast<float>(e.arg1) / 100.0f, 0.10f, 1.0f) : 1.0f;
+                char vbuf[16];
+                std::snprintf(vbuf, sizeof(vbuf), "%.2f", dvol);
+                extra_cmd = "playvol weapons/explode" + std::to_string(v) + ".wav " + std::string(vbuf) + "\n";
                 break;
             }
             case G6HL2_SFX_GREN_BOUNCE: {
@@ -1496,6 +1736,7 @@ int wmain(int argc, wchar_t** argv) {
     timeBeginPeriod(1);
     SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS); // Never preempt GTA VI / VODKA!
     disable_ecoqos(GetCurrentProcess());
+    set_gpu_priority(GetCurrentProcess(), 3); // D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL
     winrt::init_apartment(winrt::apartment_type::single_threaded);
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
 
@@ -1537,6 +1778,8 @@ int wmain(int argc, wchar_t** argv) {
 
     OverlayRenderer renderer;
     if (!renderer.init(st.hl2_hwnd)) return 3;
+    RpgAudioPlayer rpg_audio;
+    rpg_audio.init(st.hl2_dir);
     // Trim bridge's own working set immediately after D3D11/WGC init to free RAM for GTA VI!
     EmptyWorkingSet(GetCurrentProcess());
 
@@ -1550,15 +1793,15 @@ int wmain(int argc, wchar_t** argv) {
     float smooth_sway_x = 0.0f, smooth_sway_y = 0.0f;
     float bob_phase = 0.0f;
 
-    // Fast 3ms batched command thread -> instant weapon fire & HUD updates without lag!
+    // 10ms batched command thread -> combines +attack & playvol from the same frame into 1 cfg write (zero shooting lag!)
     std::thread cmd_thread([&st]() {
         int ticks = 0;
         while (g_running) {
             process_host_commands(st);
-            if ((++ticks % 250) == 0 && st.hl2_ready) {
+            if ((++ticks % 80) == 0 && st.hl2_ready) {
                 heal_cmd_queue_if_stalled(st);
             }
-            Sleep(3);
+            Sleep(10);
         }
     });
 
@@ -1692,6 +1935,7 @@ int wmain(int argc, wchar_t** argv) {
         cb.is_gravgun    = (st.shm->active_weapon == G6HL2_WEP_PHYSCANNON) ? 1.0f : 0.0f;
         cb.is_super_grav = (st.shm->host_flags & G6HL2_HOST_FLAG_SUPER_GRAVGUN) ? 1.0f : 0.0f;
         cb.is_bugbait    = (st.shm->active_weapon == G6HL2_WEP_BUGBAIT) ? 1.0f : 0.0f;
+        cb.menu_open     = (st.shm->host_flags & G6HL2_HOST_FLAG_MENU_OPEN) ? 1.0f : 0.0f;
 
         uint32_t pcnt = std::min<uint32_t>(st.shm->overlay_proj_count, G6HL2_MAX_OVERLAY_PROJS);
         cb.proj_count = static_cast<float>(pcnt);
@@ -1709,6 +1953,10 @@ int wmain(int argc, wchar_t** argv) {
 
         bool got_cap = renderer.render_frame(cb);
 
+        // Update live distance-attenuated HL2 RPG rocket engine loop (instant silence when paused/alt-tabbed/exploded)
+        float live_rpg_vol = (show_overlay && host_age_ms < 500.0) ? st.shm->rpg_rocket_vol : 0.0f;
+        rpg_audio.update(live_rpg_vol);
+
         fps_frames++;
         double fps_dt = std::chrono::duration<double>(now - last_fps_tp).count();
         if (fps_dt >= 1.0) {
@@ -1723,9 +1971,10 @@ int wmain(int argc, wchar_t** argv) {
         st.shm->bridge_flags = bflags;
         st.shm->bridge_seq++;
 
-        Sleep(show_overlay ? 6 : 25); // smooth 60 Hz overlay capture without stealing GPU from GTA VI!
+        Sleep(show_overlay ? 2 : 25); // 2ms poll (only Presents on new WGC frame -> instant display, zero GPU waste!)
     }
 
+    rpg_audio.stop();
     if (vodka_proc) CloseHandle(vodka_proc);
 
     std::printf("[hl2-bridge] Shutting down...\n");

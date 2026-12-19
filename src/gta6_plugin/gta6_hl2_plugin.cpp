@@ -89,6 +89,9 @@ struct Projectile {
     bool  held_by_e  = false; // Picked up by player with E (+use) or Gravity Gun!
     bool  on_ground  = false;
     float next_tick  = 0.28f; // Next HL2 grenade LED tick sound time
+    vise::Vec3 trail[8]{};    // Curved 3D world trail for HL2 red grenade ribbon!
+    int        trail_len = 0;
+    float      trail_cd  = 0.0f;
 };
 
 struct BulletDecal {
@@ -103,6 +106,15 @@ struct DissolvingPed {
     vise::Vec3         pos{};
     float              timer = 0.0f;
     float              max_t = 0.85f;
+};
+
+struct PinnedPed {
+    vise::NativeHandle ped{};
+    vise::Vec3         bolt_dir{};
+    vise::Vec3         pin_pos{};
+    float              timer  = 0.0f;
+    float              max_t  = 16.0f;
+    bool               pinned = false;
 };
 
 struct HudSnapshot {
@@ -165,6 +177,23 @@ struct HudSnapshot {
     };
     int dissolve_count;
     DissolveMarker dissolves[8];
+
+    struct PinnedBoltMarker {
+        float x, y;
+        float tx, ty;
+        float dist;
+    };
+    int pinned_bolt_count;
+    PinnedBoltMarker pinned_bolts[8];
+
+    struct FragTrailMarker {
+        int   pts;
+        float x[8];
+        float y[8];
+        float dist;
+    };
+    int frag_trail_count;
+    FragTrailMarker frag_trails[4];
 };
 
 // Plugin global state
@@ -190,6 +219,19 @@ int    g_last_synced_hp     = -1;
 bool   g_bridge_was_ready   = false;
 bool   g_was_unfocused      = false;
 float  g_alttab_grace_t     = 0.0f;
+float  g_blast_shield_t     = 0.0f;
+bool   g_prev_i             = false;
+int    g_last_rpg_vol       = -1;
+float  g_rpg_vol_cd         = 0.0f;
+uint32_t g_blood_wep_hash   = 0u;
+bool   g_checked_blood_wep  = false;
+vise::NativeHandle g_e_held_obj{};
+float              g_e_orig_pitch = 0.0f;
+float              g_e_orig_roll  = 0.0f;
+float              g_e_rel_yaw    = 0.0f;
+float              g_e_cur_yaw    = 0.0f;
+bool               g_viewmodel_holstered = false;
+bool               g_law_init_done       = false;
 float  g_hp_damage_flash    = 0.0f;
 float  g_ammo_flash         = 0.0f;
 int    g_clip_ammo[G6HL2_WEP_COUNT]    = { 0, 0, 18,  6,  45, 30,  6,  1, 5, 3, 0 };
@@ -235,6 +277,7 @@ struct SpinProp {
 };
 std::vector<BulletDecal>   g_decals;
 std::vector<DissolvingPed> g_dissolving;
+std::vector<PinnedPed>     g_pinned_peds;
 std::vector<SpinProp>      g_spin_props;
 
 static void show_banner(const char* text, float seconds = 2.2f);
@@ -474,6 +517,12 @@ static std::optional<g6hl2_surface_id_t> classify_gta_material_hash(uint32_t h) 
     case joaat32("GLASS_STRONG"):
     case joaat32("GLASS_WEAK"):
     case joaat32("GLASS_MEDIUM"):
+    case joaat32("GLASS_PANE"):
+    case joaat32("GLASS_PANEL"):
+    case joaat32("GLASS_DOOR"):
+    case joaat32("WINDOW_GLASS"):
+    case joaat32("SHOP_GLASS"):
+    case joaat32("STORE_GLASS"):
     case joaat32("PERSPEX"):
     case joaat32("EMISSIVE_GLASS"):
     case joaat32("TVSCREEN"):
@@ -528,9 +577,54 @@ static std::optional<g6hl2_surface_id_t> classify_gta_material_hash(uint32_t h) 
     case joaat32("IRON"):
         return G6HL2_SURF_METAL;
 
-    // Wood / docks / crates / trees / bushes
+    // Wood / houses / siding / docks / crates / trees / bushes
     case joaat32("WOOD"):
     case joaat32("WOOD_PLANK"):
+    case joaat32("WOOD_SIDING"):
+    case joaat32("WOOD_CLADDING"):
+    case joaat32("WOOD_PANEL"):
+    case joaat32("WOOD_BOARD"):
+    case joaat32("WOOD_SHINGLE"):
+    case joaat32("WOOD_TRIM"):
+    case joaat32("WOOD_DOOR"):
+    case joaat32("WOOD_FENCE"):
+    case joaat32("WOOD_POST"):
+    case joaat32("WOOD_DECK"):
+    case joaat32("WOOD_BEAM"):
+    case joaat32("WOOD_PAINTED"):
+    case joaat32("WOOD_DRY"):
+    case joaat32("WOOD_WEATHERED"):
+    case joaat32("WOOD_FRAME"):
+    case joaat32("WOOD_ROOF"):
+    case joaat32("WOOD_WALL"):
+    case joaat32("WOOD_STAIRS"):
+    case joaat32("WOOD_PORCH"):
+    case joaat32("WOOD_RAIL"):
+    case joaat32("WOOD_CRATE"):
+    case joaat32("WOOD_BOX"):
+    case joaat32("WOOD_BARREL"):
+    case joaat32("WOOD_BENCH"):
+    case joaat32("WOOD_TABLE"):
+    case joaat32("WOOD_CHAIR"):
+    case joaat32("WOOD_FLOOR"):
+    case joaat32("WOOD_PALLET"):
+    case joaat32("WOOD_DOCK"):
+    case joaat32("WOOD_PIER"):
+    case joaat32("PLYWOOD"):
+    case joaat32("TIMBER"):
+    case joaat32("LUMBER"):
+    case joaat32("CEDAR"):
+    case joaat32("PINE"):
+    case joaat32("OAK"):
+    case joaat32("CLAPBOARD"):
+    case joaat32("SIDING"):
+    case joaat32("VINYL_SIDING"):
+    case joaat32("LOG"):
+    case joaat32("LOGS"):
+    case joaat32("BAMBOO"):
+    case joaat32("WICKER"):
+    case joaat32("PALM_BARK"):
+    case joaat32("PALM_TRUNK"):
     case joaat32("WOOD_SOLID_SMALL"):
     case joaat32("WOOD_SOLID_MEDIUM"):
     case joaat32("WOOD_SOLID_LARGE"):
@@ -805,7 +899,8 @@ static g6hl2_surface_id_t detect_surface_at_hit(
     if (vise::game::Interior(inv).from_entity(player_ped) != 0) return G6HL2_SURF_TILE;
 
     if (hit_normal.z < 0.55f) {
-        return G6HL2_SURF_CONCRETE;
+        // Suburban wooden houses & fences (non-road vertical walls at low elevation) vs urban concrete
+        return on_road ? G6HL2_SURF_CONCRETE : G6HL2_SURF_WOOD;
     }
     if (on_road) return G6HL2_SURF_CONCRETE;
     if (hit_pos.z < 5.5f) return G6HL2_SURF_SAND;
@@ -826,6 +921,72 @@ static float get_vehicle_max_extent(vise::game::NativeInvoker inv, vise::NativeH
     return (std::isfinite(ext) && ext > 0.5f && ext < 120.0f) ? ext : 5.0f;
 }
 
+// Binary-verified MISC::GET_MODEL_DIMENSIONS (0x2FAB58182347222A, 3 cells: model64, &min, &max)
+// Used for HL2 +use (E key) carrying of light boxes/crates/props!
+static bool is_light_pickup_object(vise::game::NativeInvoker inv, vise::NativeHandle obj) {
+    if (!obj.valid()) return false;
+    vise::game::Entity ent(inv, obj);
+    if (!ent.exists()) return false;
+    uint64_t model = ent.model_hash();
+    if (model == 0u) return false;
+    alignas(16) vise::game::AlignedVec3 mn{};
+    alignas(16) vise::game::AlignedVec3 mx{};
+    if (!inv.invoke_void(vise::natives::MISC::GET_MODEL_DIMENSIONS, model, &mn, &mx)) {
+        return false;
+    }
+    float dx = std::fabs(mx.x - mn.x);
+    float dy = std::fabs(mx.y - mn.y);
+    float dz = std::fabs(mx.z - mn.z);
+    if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz)) return false;
+    float max_d = std::max(dx, std::max(dy, dz));
+    float vol   = dx * dy * dz;
+    // Includes boxes, crates, buckets, cones, chairs & small street trash bins!
+    return (max_d > 0.05f && max_d <= 2.15f && vol <= 4.0f);
+}
+
+static void set_viewmodel_holstered(bool holster) {
+    if (g_viewmodel_holstered == holster) return;
+    g_viewmodel_holstered = holster;
+    push_bridge_cmd(G6HL2_CMD_SET_VIEWMODEL_VIS, holster ? 0 : 1, 0);
+}
+
+// Authentic GTA VI blood spray, wound decals & blood pools on shot NPCs!
+// Binary-verified: SHOOT_SINGLE_BULLET_BETWEEN_COORDS (0x389F90D37989AB34),
+// _ADD_BLOOD_POOLS_FOR_PED (0x0C1416C020317316), _ADD_BLOOD_POOL_AT_COORDS (0x59FEB2B005D13387).
+static void spawn_ped_blood(
+    vise::game::NativeInvoker inv,
+    vise::NativeHandle player_ped,
+    vise::NativeHandle target_ped,
+    vise::Vec3 hit_pos,
+    vise::Vec3 dir)
+{
+    if (!g_checked_blood_wep) {
+        g_checked_blood_wep = true;
+        static constexpr const char* kCandidates[] = {
+            "WEAPON_PISTOL", "WEAPON_COMBATPISTOL", "WEAPON_PISTOL_MK2",
+            "WEAPON_MICROSMG", "WEAPON_CARBINERIFLE", "WEAPON_PUMPSHOTGUN"
+        };
+        vise::game::Weapon wep(inv);
+        for (const char* name : kCandidates) {
+            uint32_t h = vise::game::joaat32(name);
+            if (wep.is_valid(h)) {
+                g_blood_wep_hash = h;
+                break;
+            }
+        }
+    }
+    if (g_blood_wep_hash != 0u) {
+        vise::Vec3 b_from = vec_sub(hit_pos, vec_scale(dir, 0.35f));
+        vise::Vec3 b_to   = vec_add(hit_pos, vec_scale(dir, 0.35f));
+        (void)inv.invoke_void(
+            vise::natives::MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS,
+            b_from, b_to, int32_t{1}, true, g_blood_wep_hash,
+            player_ped, false, 1000.0f, true);
+    }
+    (void)inv.invoke_void(vise::natives::GRAPHICS::_ADD_BLOOD_POOLS_FOR_PED, target_ped);
+    (void)inv.invoke_void(vise::natives::GRAPHICS::_ADD_BLOOD_POOL_AT_COORDS, hit_pos);
+}
+
 static void record_impact_decal(vise::Vec3, bool, g6hl2_surface_id_t) {
     // 2D overlay rectangles removed (replaced with clean 3D spark light in world!)
 }
@@ -844,14 +1005,14 @@ static EntityWeightInfo compute_entity_weight(vise::game::NativeInvoker inv, vis
     EntityWeightInfo w{};
     if (is_ped) {
         w.weight_cls = 0; w.mass_scale = 1.0f; w.hold_dist = 3.2f;
-        w.punt_speed = g_super_gravgun ? 34.0f : 19.0f;
-        w.punt_vz = 1.2f; w.kp = g_super_gravgun ? 13.5f : 10.5f; w.max_pull = 24.0f;
+        w.punt_speed = g_super_gravgun ? 26.0f : 13.0f;
+        w.punt_vz = 1.0f; w.kp = g_super_gravgun ? 13.5f : 10.5f; w.max_pull = 24.0f;
         return w;
     }
     if (!is_veh) {
         w.weight_cls = 0; w.mass_scale = 1.0f; w.hold_dist = 3.0f;
-        w.punt_speed = g_super_gravgun ? 36.0f : 21.0f;
-        w.punt_vz = 1.4f; w.kp = g_super_gravgun ? 13.5f : 10.5f; w.max_pull = 24.0f;
+        w.punt_speed = g_super_gravgun ? 27.0f : 13.5f;
+        w.punt_vz = 1.1f; w.kp = g_super_gravgun ? 13.5f : 10.5f; w.max_pull = 24.0f;
         return w;
     }
     int32_t vcls = inv.call<int32_t>(vise::natives::VEHICLE::GET_VEHICLE_CLASS, h);
@@ -860,18 +1021,18 @@ static EntityWeightInfo compute_entity_weight(vise::game::NativeInvoker inv, vis
         float ext = get_vehicle_max_extent(inv, h);
         if (ext < 4.8f) {
             w.weight_cls = 0; w.mass_scale = 0.92f; w.hold_dist = 3.8f;
-            w.punt_speed = g_super_gravgun ? 28.0f : 15.5f;
-            w.punt_vz = 1.8f; w.kp = g_super_gravgun ? 13.0f : 10.0f; w.max_pull = 22.0f;
+            w.punt_speed = g_super_gravgun ? 21.0f : 10.5f;
+            w.punt_vz = 1.3f; w.kp = g_super_gravgun ? 13.0f : 10.0f; w.max_pull = 22.0f;
         } else if (ext < 9.5f) {
             w.weight_cls = 1; w.mass_scale = g_super_gravgun ? 0.90f : 0.65f; w.hold_dist = 5.0f;
-            w.punt_speed = g_super_gravgun ? 23.0f : 12.0f;
-            w.punt_vz = g_super_gravgun ? 2.6f : 1.6f;
+            w.punt_speed = g_super_gravgun ? 18.0f : 8.2f;
+            w.punt_vz = g_super_gravgun ? 2.1f : 1.1f;
             w.kp = g_super_gravgun ? 11.0f : 7.5f; w.max_pull = g_super_gravgun ? 22.0f : 15.0f;
         } else {
             w.weight_cls = g_super_gravgun ? 1 : 2;
             w.mass_scale = g_super_gravgun ? 0.55f : 0.14f; w.hold_dist = 8.2f;
-            w.punt_speed = g_super_gravgun ? 15.0f : 0.0f;
-            w.punt_vz = g_super_gravgun ? 2.2f : 0.0f;
+            w.punt_speed = g_super_gravgun ? 13.5f : 0.0f;
+            w.punt_vz = g_super_gravgun ? 1.8f : 0.0f;
             w.kp = g_super_gravgun ? 7.5f : 2.4f; w.max_pull = g_super_gravgun ? 16.0f : 6.0f;
         }
     } else if (vcls == 15 || vcls == 16 || vcls == 21) {
@@ -879,29 +1040,29 @@ static EntityWeightInfo compute_entity_weight(vise::game::NativeInvoker inv, vis
         w.weight_cls = g_super_gravgun ? 1 : 2;
         w.mass_scale = g_super_gravgun ? 0.55f : 0.12f;
         w.hold_dist  = 8.5f;
-        w.punt_speed = g_super_gravgun ? 14.5f : 0.0f;
-        w.punt_vz    = g_super_gravgun ? 2.0f : 0.0f;
+        w.punt_speed = g_super_gravgun ? 13.5f : 0.0f;
+        w.punt_vz    = g_super_gravgun ? 1.8f : 0.0f;
         w.kp         = g_super_gravgun ? 7.5f : 2.4f;
         w.max_pull   = g_super_gravgun ? 16.0f : 6.0f;
     } else if (vcls == 10 || vcls == 11 || vcls == 12 || vcls == 17 || vcls == 19 || vcls == 20) {
-        // Trucks, buses, vans: heavy in Orange, solid in Blue Super mode!
-        w.weight_cls = g_super_gravgun ? 1 : 2;
-        w.mass_scale = g_super_gravgun ? 0.78f : 0.28f;
-        w.hold_dist  = 6.4f;
-        w.punt_speed = g_super_gravgun ? 18.0f : 6.5f;
-        w.punt_vz    = g_super_gravgun ? 2.2f : 0.8f;
-        w.kp         = g_super_gravgun ? 9.5f : 4.2f;
-        w.max_pull   = g_super_gravgun ? 20.0f : 10.0f;
+        // Buses, trucks, vans: lighter and liftable cleanly (weight_cls = 1!)
+        w.weight_cls = 1;
+        w.mass_scale = g_super_gravgun ? 0.82f : 0.50f;
+        w.hold_dist  = 6.2f;
+        w.punt_speed = g_super_gravgun ? 15.0f : 6.8f;
+        w.punt_vz    = g_super_gravgun ? 1.8f : 1.0f;
+        w.kp         = g_super_gravgun ? 10.0f : 6.2f;
+        w.max_pull   = g_super_gravgun ? 22.0f : 14.0f;
     } else if (vcls == 8 || vcls == 13) {
         w.weight_cls = 1; w.mass_scale = g_super_gravgun ? 1.0f : 0.75f; w.hold_dist = 4.0f;
-        w.punt_speed = g_super_gravgun ? 28.0f : 15.5f;
-        w.punt_vz = 1.8f; w.kp = g_super_gravgun ? 12.0f : 9.0f; w.max_pull = 24.0f;
+        w.punt_speed = g_super_gravgun ? 21.0f : 10.5f;
+        w.punt_vz = 1.3f; w.kp = g_super_gravgun ? 12.0f : 9.0f; w.max_pull = 24.0f;
     } else {
-        // Cars / SUVs / police: balanced realistic HL2 Gravity Gun launch (not orbital!)
-        w.weight_cls = 1; w.mass_scale = g_super_gravgun ? 0.90f : 0.52f; w.hold_dist = 5.4f;
-        w.punt_speed = g_super_gravgun ? 23.0f : 11.5f;
-        w.punt_vz = g_super_gravgun ? 2.6f : 1.5f;
-        w.kp = g_super_gravgun ? 11.0f : 6.8f; w.max_pull = g_super_gravgun ? 24.0f : 15.0f;
+        // Cars / SUVs / police: grounded, natural HL2 Gravity Gun launch (not orbital!)
+        w.weight_cls = 1; w.mass_scale = g_super_gravgun ? 0.90f : 0.55f; w.hold_dist = 5.4f;
+        w.punt_speed = g_super_gravgun ? 18.0f : 7.8f;
+        w.punt_vz = g_super_gravgun ? 2.1f : 1.1f;
+        w.kp = g_super_gravgun ? 11.0f : 7.0f; w.max_pull = g_super_gravgun ? 24.0f : 15.0f;
     }
     return w;
 }
@@ -1034,19 +1195,19 @@ static void release_gravgun_entity(vise::game::NativeInvoker inv, vise::NativeHa
                 vise::Vec3 torque_pt = vec_add(cur, vec_add(vec_scale(side, 1.35f), {0.0f, 0.0f, -0.55f}));
                 vise::game::Fire(inv).add_owned_explosion(
                     player_ped, torque_pt, vise::game::ExplosionTag::DirAir,
-                    g_super_gravgun ? 0.55f : 0.35f, false, true, 0.14f);
+                    g_super_gravgun ? 0.22f : 0.14f, false, true, 0.10f);
                 if (wcls < 2) add_thrown_spin(inv, g_held_entity, true);
             } else if (!g_held_is_ped && wcls < 2) {
                 vise::Vec3 torque_pt = vec_add(cur, vec_add(vec_scale(side, 0.45f), {0.0f, 0.0f, -0.25f}));
                 vise::game::Fire(inv).add_owned_explosion(
                     player_ped, torque_pt, vise::game::ExplosionTag::DirAir,
-                    0.30f, false, true, 0.10f);
+                    0.14f, false, true, 0.08f);
                 add_thrown_spin(inv, g_held_entity, false);
             } else if (wcls < 2) {
                 vise::Vec3 blast_pos = vec_sub(cur, vec_scale(punt_dir, 0.75f));
                 vise::game::Fire(inv).add_owned_explosion(
                     player_ped, blast_pos, vise::game::ExplosionTag::DirAir,
-                    0.35f, false, true, 0.14f);
+                    0.16f, false, true, 0.10f);
             }
         }
     }
@@ -1128,6 +1289,12 @@ static g6hl2::TraceHit gta_move_raycast(void* raw_ctx, g6hl2::Vec3f from, g6hl2:
     g6hl2::TraceHit out{};
     if (h.has_value() && h->hit) {
         out.hit = true;
+        out.is_dynamic_entity = h->entity.valid() &&
+            (c->world && (
+                vise::game::NativeInvoker(g_host).call<bool>(vise::natives::ENTITY::IS_ENTITY_AN_OBJECT, h->entity) ||
+                vise::game::NativeInvoker(g_host).call<bool>(vise::natives::ENTITY::IS_ENTITY_A_VEHICLE, h->entity) ||
+                vise::game::NativeInvoker(g_host).call<bool>(vise::natives::ENTITY::IS_ENTITY_A_PED, h->entity)
+            ));
         out.point = {h->coords.x, h->coords.y, h->coords.z};
         out.normal = {h->normal.x, h->normal.y, h->normal.z};
         if (is_down_ray) c->last_ground_entity = h->entity;
@@ -1181,7 +1348,8 @@ static void damage_and_knock_entity(
             : std::max(1, static_cast<int>(std::round(damage * scale * 1.85f)));
         int new_hp = std::max(0, hp - scaled_dmg);
         ent.set_health(new_hp, player_ped, true, false);
-        // Subtle blood impact light + flesh hit sound
+        // Real GTA VI blood spray, wound decals & ground blood pool on shot NPCs!
+        spawn_ped_blood(inv, player_ped, target, hit_pos, dir);
         draw_world_point_light(inv, hit_pos, 210, 12, 12, 1.8f, 3.8f);
         if (g_impact_sfx_cd <= 0.0f) {
             push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_BULLET_IMPACT, static_cast<int32_t>(G6HL2_SURF_FLESH));
@@ -1490,19 +1658,19 @@ static void handle_primary_fire(
                 if (is_veh) {
                     vise::game::Entity ent(inv, hit->entity);
                     if (ent.exists()) {
-                        vise::Vec3 v = vec_add(ent.get_velocity(), vec_scale(cam_fwd, wi.punt_speed * 0.62f));
-                        v.z += wi.punt_vz * 0.85f;
+                        vise::Vec3 v = vec_add(ent.get_velocity(), vec_scale(cam_fwd, wi.punt_speed * 0.55f));
+                        v.z += wi.punt_vz * 0.70f;
                         ent.set_velocity(v);
                     }
                 } else {
-                    damage_and_knock_entity(inv, player_ped, hit->entity, cam_pos, hit->coords, cam_fwd, 28, wi.punt_speed * 0.65f, true);
+                    damage_and_knock_entity(inv, player_ped, hit->entity, cam_pos, hit->coords, cam_fwd, 22, wi.punt_speed * 0.55f, true);
                 }
                 vise::Vec3 blast_pos = vec_sub(hit->coords, vec_scale(cam_fwd, 0.65f));
                 vise::game::Fire(inv).add_owned_explosion(
                     player_ped, blast_pos, vise::game::ExplosionTag::DirAir,
-                    is_veh ? 0.30f : 0.35f, false, true, 0.18f);
+                    0.12f, false, true, 0.12f);
                 if (!is_ped) add_thrown_spin(inv, hit->entity, is_veh);
-                cam.shake_gameplay(vise::game::Camera::kShakeHand, 0.28f);
+                cam.shake_gameplay(vise::game::Camera::kShakeHand, 0.22f);
             } else {
                 // Authentic HL2 Gravity Gun: aiming at nothing/wall empty-handed cannot blast — dry-fire sound only!
                 push_bridge_cmd(G6HL2_CMD_GRAVGUN_DRYFIRE, 1, 0);
@@ -1596,11 +1764,13 @@ static void handle_primary_fire(
     case G6HL2_WEP_RPG:
         push_bridge_cmd(G6HL2_CMD_PRIMARY_FIRE, 1, 110);
         push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_RPG_LAUNCH, 0);
+        g_last_rpg_vol = 10;
+        g_rpg_vol_cd   = 0.08f;
         trigger_muzzle_light(1.0f, 0.52f, 0.12f, 1.0f);
         g_recoil_kick = 0.95f;
         g_projectiles.push_back({
             ProjKind::RpgRocket,
-            vec_add(cam_pos, vec_scale(cam_fwd, 1.5f)),
+            vec_add(cam_pos, vec_scale(cam_fwd, 0.85f)),
             vec_scale(cam_fwd, 30.0f),
             0.0f, 8.0f, 0
         });
@@ -1697,11 +1867,12 @@ static void handle_secondary_fire(
         push_bridge_cmd(G6HL2_CMD_SECONDARY_FIRE, 1, 90);
         trigger_muzzle_light(1.0f, 0.65f, 0.20f, 0.90f);
         g_recoil_kick = 0.65f;
-        vise::Vec3 v = vec_scale(cam_fwd, 32.0f);
-        v.z += 3.0f;
+        vise::Vec3 v = vec_scale(cam_fwd, 30.0f);
+        v.z += 2.6f;
+        // Spawn close (0.55m) so aiming straight at feet for SMG1 nade-boost never spawns below ground!
         g_projectiles.push_back({
             ProjKind::SmgGrenade,
-            vec_add(cam_pos, vec_scale(cam_fwd, 1.2f)),
+            vec_add(cam_pos, vec_scale(cam_fwd, 0.55f)),
             v, 0.0f, 5.0f, 0
         });
         break;
@@ -1784,49 +1955,73 @@ static void detonate_car_killer_explosion(
     bool is_rpg = false,
     float self_boost_hu = 600.0f)
 {
-    push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, is_rpg ? G6HL2_SFX_RPG_EXPLODE : G6HL2_SFX_EXPLODE, 0);
-
-    // Authentic HL2 Explosive Self-Boost (Frag / SMG1 Grenade / RPG rocket-jumping!) with ~20 HP self-damage!
     bool apply_self_boost = false;
     float boost_falloff = 0.0f;
+    float player_dist   = 100.0f;
     vise::Vec3 boost_dir{0.0f, 0.0f, 1.0f};
     vise::game::Player player = vise::game::Player::local(inv);
     vise::game::Entity p_ent(inv, player_ped);
-    if (g_hl2_active && !g_noclip && p_ent.exists() && self_boost_hu > 1.0f) {
+    if (p_ent.exists()) {
         vise::Vec3 p_pos = g_move.state.initialized
             ? vise::Vec3{g_move.state.pos_m.x, g_move.state.pos_m.y, g_move.state.pos_m.z}
             : p_ent.coords();
         vise::Vec3 to_p = vec_sub(p_pos, pos);
-        float dist = vec_len(to_p);
-        float boost_rad = std::max(radius, 5.8f);
-        if (dist < boost_rad) {
+        player_dist = vec_len(to_p);
+        float boost_rad = std::max(radius + 1.2f, 6.8f);
+        if (g_hl2_active && !g_noclip && self_boost_hu > 1.0f && player_dist < boost_rad) {
             apply_self_boost = true;
-            boost_falloff = std::clamp(1.0f - (dist / boost_rad) * 0.72f, 0.28f, 1.0f);
-            boost_dir = (dist > 0.15f) ? vec_scale(to_p, 1.0f / dist) : vise::Vec3{0.0f, 0.0f, 1.0f};
-            boost_dir.z = std::max(boost_dir.z, 0.62f);
-            boost_dir = vec_norm(boost_dir);
+            boost_falloff = std::clamp(1.0f - (player_dist / boost_rad) * 0.65f, 0.35f, 1.0f);
+            // Authentic Half-Life 2 horizontal nade/SMG/RPG boost (mostly horizontal push, very low hop!)
+            float hlen = std::hypot(to_p.x, to_p.y);
+            if (hlen > 0.18f) {
+                boost_dir = {to_p.x / hlen, to_p.y / hlen, 0.0f};
+            } else {
+                // Explosion dead under feet: push horizontally along player's facing direction!
+                vise::Vec3 cf = vise::game::rot_rad_to_forward(vise::game::Camera(inv).cam_rot_rad());
+                float cfl = std::hypot(cf.x, cf.y);
+                boost_dir = (cfl > 0.01f) ? vise::Vec3{cf.x / cfl, cf.y / cfl, 0.0f} : vise::Vec3{0.0f, 1.0f, 0.0f};
+            }
         }
     }
+
+    int dist_vol = std::clamp(static_cast<int>(std::round(100.0f / (1.0f + player_dist * 0.045f))), 10, 100);
+    push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, is_rpg ? G6HL2_SFX_RPG_EXPLODE : G6HL2_SFX_EXPLODE, dist_vol);
+    if (is_rpg) g_last_rpg_vol = -1;
 
     int pre_hp = apply_self_boost ? p_ent.health() : 0;
     int max_hp = apply_self_boost ? std::max(100, p_ent.max_health()) : 100;
     if (apply_self_boost) {
-        // Shield player from GTA VI's lethal native blast so we apply controlled HL2 ~20 HP self-damage!
+        // 600ms dual shield (player + entity) guarantees neither Frag, SMG1 nor RPG native blasts insta-kill you!
+        g_blast_shield_t = std::max(g_blast_shield_t, 0.60f);
         player.set_invincible(true);
+        p_ent.set_invincible(true);
     }
 
     fire.add_owned_explosion(player_ped, pos, main_tag, damage_scale, true, false, cam_shake);
 
     if (apply_self_boost) {
-        player.set_invincible(g_alttab_grace_t > 0.0f);
-        if (g_move.state.initialized) {
-            float boost = self_boost_hu * boost_falloff;
-            g_move.state.velocity_hu.x += boost_dir.x * boost;
-            g_move.state.velocity_hu.y += boost_dir.y * boost;
-            g_move.state.velocity_hu.z  = std::max(g_move.state.velocity_hu.z, 0.0f) + boost_dir.z * boost;
-            g_move.state.on_ground = false;
-            g_move.state.pos_m.z  += 0.14f;
+        // Authentic HL2 nade/SMG/RPG boost: huge horizontal speed (x1.45 when crouched with Ctrl), LOW vertical hop!
+        const bool crouched = key_down(VK_CONTROL);
+        const float crouch_mult = crouched ? 1.45f : 1.0f;
+        if (!g_move.state.initialized) {
+            auto cp = p_ent.coords();
+            g_move.reset({cp.x, cp.y, cp.z}, {}, false);
         }
+        float horiz_boost = self_boost_hu * boost_falloff * crouch_mult;
+        float hop_vz      = (crouched ? 210.0f : 165.0f) * std::clamp(boost_falloff + 0.15f, 0.65f, 1.0f);
+        g_move.state.velocity_hu.x += boost_dir.x * horiz_boost;
+        g_move.state.velocity_hu.y += boost_dir.y * horiz_boost;
+        g_move.state.velocity_hu.z  = std::max(g_move.state.velocity_hu.z, 0.0f) + hop_vz;
+        g_move.state.on_ground = false;
+        g_move.state.pos_m.z  += 0.26f;
+        p_ent.set_has_gravity(false);
+        p_ent.set_coords({g_move.state.pos_m.x, g_move.state.pos_m.y, g_move.state.pos_m.z}, false, false, false, 0.0f);
+        p_ent.set_velocity({
+            g_move.state.velocity_hu.x * g6hl2::kHuToMeters,
+            g_move.state.velocity_hu.y * g6hl2::kHuToMeters,
+            g_move.state.velocity_hu.z * g6hl2::kHuToMeters
+        });
+
         int self_dmg = std::max(5, static_cast<int>(std::round((20.0f * static_cast<float>(max_hp) / 100.0f) * boost_falloff)));
         int new_hp = std::max(0, pre_hp - self_dmg);
         p_ent.set_health(new_hp, player_ped, false, false);
@@ -1907,7 +2102,7 @@ static void step_projectiles(
             p.vel = {};
             if (p.life >= p.max_life) {
                 detonate_car_killer_explosion(inv, world, fire, player_ped, p.pos, {},
-                    vise::game::ExplosionTag::Grenade, 5.8f, 1.55f, 0.72f, 0.55f, false, 610.0f);
+                    vise::game::ExplosionTag::Grenade, 5.8f, 1.55f, 0.72f, 0.55f, false, 620.0f);
                 it = g_projectiles.erase(it);
                 continue;
             }
@@ -1949,15 +2144,16 @@ static void step_projectiles(
             }
         }
 
+        vise::Vec3 ray_from = (p.life <= dt * 1.5f && (p.kind == ProjKind::SmgGrenade || p.kind == ProjKind::RpgRocket)) ? cam_pos : p.pos;
         vise::Vec3 next_pos = vec_add(p.pos, vec_scale(p.vel, dt));
-        auto hit = raycast_with_material(inv, p.pos, next_pos, -1, player_ped, 4);
+        auto hit = raycast_with_material(inv, ray_from, next_pos, -1, player_ped, 4);
         bool remove = (p.life >= p.max_life);
 
         if (hit.has_value() && hit->hit) {
             switch (p.kind) {
             case ProjKind::SmgGrenade:
                 detonate_car_killer_explosion(inv, world, fire, player_ped, hit->coords, hit->entity,
-                    vise::game::ExplosionTag::Grenade, 5.5f, 1.35f, 0.65f, 0.45f, false, 580.0f);
+                    vise::game::ExplosionTag::Grenade, 5.5f, 1.35f, 0.65f, 0.45f, false, 540.0f);
                 remove = true;
                 break;
             case ProjKind::RpgRocket:
@@ -1967,7 +2163,26 @@ static void step_projectiles(
                 break;
             case ProjKind::CrossbowBolt:
                 if (hit->entity.valid()) {
-                    damage_and_knock_entity(inv, player_ped, hit->entity, p.pos, hit->coords, vec_norm(p.vel), 130, 12.0f, true);
+                    vise::Vec3 bdir = vec_norm(p.vel);
+                    const bool hit_ped = inv.call<bool>(vise::natives::ENTITY::IS_ENTITY_A_PED, hit->entity);
+                    damage_and_knock_entity(inv, player_ped, hit->entity, p.pos, hit->coords, bdir, 140, 22.0f, true);
+                    if (hit_ped && !vise::game::handles_equal(hit->entity, player_ped)) {
+                        // Authentic HL2 Crossbow rebar knockback + wall pinning!
+                        vise::game::Entity pe(inv, hit->entity);
+                        if (pe.exists()) {
+                            pe.set_health(0, player_ped, true, false);
+                            if (!vise::game::Ragdoll(inv).is_ragdoll(hit->entity)) {
+                                force_ped_ragdoll_for_gravgun(inv, hit->entity, player_ped, 8000, 16000);
+                            }
+                            vise::Vec3 launch = vec_scale(bdir, 22.0f);
+                            launch.z += 2.2f;
+                            pe.set_velocity(launch);
+                            vise::Vec3 kick_pt = vec_sub(hit->coords, vec_scale(bdir, 0.55f));
+                            fire.add_owned_explosion(player_ped, kick_pt, vise::game::ExplosionTag::DirAir, 0.45f, false, true, 0.08f);
+                            if (g_pinned_peds.size() >= 8) g_pinned_peds.erase(g_pinned_peds.begin());
+                            g_pinned_peds.push_back({hit->entity, bdir, hit->coords, 0.0f, 16.0f, false});
+                        }
+                    }
                 } else {
                     auto surf = detect_surface_at_hit(inv, player_ped, hit->coords, hit->normal, {}, hit->material_hash);
                     push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_BULLET_IMPACT, static_cast<int32_t>(surf));
@@ -2042,12 +2257,15 @@ static void step_projectiles(
         if (remove && (p.kind == ProjKind::FragGrenade || p.kind == ProjKind::Ar2EnergyBall || p.kind == ProjKind::RpgRocket)) {
             if (p.kind == ProjKind::FragGrenade) {
                 detonate_car_killer_explosion(inv, world, fire, player_ped, p.pos, {},
-                    vise::game::ExplosionTag::Grenade, 5.8f, 1.55f, 0.72f, 0.55f, false, 610.0f);
+                    vise::game::ExplosionTag::Grenade, 5.8f, 1.55f, 0.72f, 0.55f, false, 620.0f);
             } else if (p.kind == ProjKind::Ar2EnergyBall) {
                 fire.add_owned_explosion(player_ped, p.pos, vise::game::ExplosionTag::Flashbang, 0.75f, true, false, 0.30f);
                 push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_AR2_EXPLODE, 0);
             } else if (p.kind == ProjKind::RpgRocket && p.life >= p.max_life) {
-                push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_RPG_EXPLODE, 0);
+                float d_exp = vec_len(vec_sub(p.pos, cam_pos));
+                int dvol = std::clamp(static_cast<int>(std::round(100.0f / (1.0f + d_exp * 0.045f))), 10, 100);
+                push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_RPG_EXPLODE, dvol);
+                g_last_rpg_vol = -1;
             }
         }
 
@@ -2055,6 +2273,19 @@ static void step_projectiles(
         if (remove) {
             it = g_projectiles.erase(it);
         } else {
+            if (p.kind == ProjKind::FragGrenade) {
+                // Record 8-point curved 3D history for authentic long HL2 crimson grenade trail!
+                p.trail_cd -= dt;
+                if (p.trail_len == 0 || p.trail_cd <= 0.0f) {
+                    p.trail_cd = 0.032f;
+                    if (p.trail_len < 8) {
+                        p.trail[p.trail_len++] = p.pos;
+                    } else {
+                        for (int ti = 0; ti < 7; ++ti) p.trail[ti] = p.trail[ti + 1];
+                        p.trail[7] = p.pos;
+                    }
+                }
+            }
             if (p.kind == ProjKind::FragGrenade && p.life >= p.next_tick) {
                 float fuse = std::clamp(p.life / std::max(p.max_life, 0.1f), 0.0f, 1.0f);
                 p.next_tick = p.life + (fuse > 0.70f ? 0.14f : 0.34f);
@@ -2093,8 +2324,10 @@ static void step_projectiles(
                 p.on_screen = true;
                 p.screen_x = sp->x;
                 p.screen_y = sp->y;
-                // Project short motion tail behind projectile for realistic 3D streak/exhaust
-                vise::Vec3 tail_w = vec_sub(p.pos, vec_scale(vec_norm(p.vel), (p.kind == ProjKind::RpgRocket || p.kind == ProjKind::CrossbowBolt) ? 1.4f : 0.45f));
+                // Project longer glowing red trail tail for Frag Grenade (2.2m) & exhaust for RPG/Crossbow
+                float tail_len = (p.kind == ProjKind::FragGrenade) ? 2.2f
+                    : ((p.kind == ProjKind::RpgRocket || p.kind == ProjKind::CrossbowBolt) ? 1.4f : 0.45f);
+                vise::Vec3 tail_w = vec_sub(p.pos, vec_scale(vec_norm(p.vel), tail_len));
                 auto tp = hud.screen_position_from_world(tail_w);
                 if (tp.has_value()) {
                     p.tail_x = tp->x;
@@ -2212,10 +2445,54 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
     }
     g_prev_g = gkey;
 
-    // F key: allow GTA VI door opening / vehicle entry smoothly without teleporting ped back!
+    // I key: Classic Half-Life 2 `impulse 101` (full health + all weapons & ammo!)
+    bool ikey = fg && key_down('I');
+    if (ikey && !g_prev_i && g_hl2_active && ped.valid() && ped.exists()) {
+        int max_hp = std::max(100, ped.max_health());
+        ped.set_health(max_hp, {}, false, false);
+        g_last_synced_hp = 100;
+        for (int wi = 0; wi < G6HL2_WEP_COUNT; ++wi) {
+            g_clip_ammo[wi] = g_clip_max[wi];
+        }
+        g_reserve_ammo[G6HL2_WEP_PISTOL]   = 150;
+        g_reserve_ammo[G6HL2_WEP_357]      = 12;
+        g_reserve_ammo[G6HL2_WEP_SMG1]     = 225;
+        g_reserve_ammo[G6HL2_WEP_AR2]      = 60;
+        g_reserve_ammo[G6HL2_WEP_SHOTGUN]  = 30;
+        g_reserve_ammo[G6HL2_WEP_CROSSBOW] = 10;
+        g_alt_ammo[G6HL2_WEP_SMG1]         = 3;
+        g_alt_ammo[G6HL2_WEP_AR2]          = 3;
+        push_bridge_cmd(G6HL2_CMD_IMPULSE_101, 0, 0);
+        show_banner("IMPULSE 101", 1.6f);
+    }
+    g_prev_i = ikey;
+
+    // F key: ONLY yield to GTA VI vehicle-entry when a vehicle is ACTUALLY within 4.5m (zero camera/stop glitch on open road!)
     bool fkey = fg && key_down('F');
-    if (fkey && !g_prev_fkey && g_hl2_active && !g_noclip) {
-        g_door_interact_t = 0.70f;
+    if (fkey && !g_prev_fkey && g_hl2_active && !g_noclip && ped.valid() && ped.exists()) {
+        vise::Vec3 cp = cam.coords();
+        vise::Vec3 cr = cam.cam_rot_rad();
+        vise::Vec3 cf = vise::game::rot_rad_to_forward(cr);
+        vise::Vec3 cright = vec_norm({cf.y, -cf.x, 0.0f});
+        vise::Vec3 cup = {0.0f, 0.0f, 1.0f};
+        auto vhit = cast_cone_entity_ray(inv, world, cp, cf, cright, cup, 4.5f, ped.handle());
+        bool near_veh = (vhit.has_value() && inv.call<bool>(vise::natives::ENTITY::IS_ENTITY_A_VEHICLE, vhit->entity));
+        if (!near_veh) {
+            // Also check immediately beside/around player feet for parked cars
+            vise::Vec3 pp = ped.coords();
+            static constexpr float kDirs[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
+            for (auto& d : kDirs) {
+                auto h = world.raycast(pp, {pp.x + d[0] * 3.5f, pp.y + d[1] * 3.5f, pp.z}, -1, ped.handle(), 4);
+                if (h.has_value() && h->hit && h->entity.valid() &&
+                    inv.call<bool>(vise::natives::ENTITY::IS_ENTITY_A_VEHICLE, h->entity)) {
+                    near_veh = true;
+                    break;
+                }
+            }
+        }
+        if (near_veh) {
+            g_door_interact_t = 0.70f;
+        }
     }
     g_prev_fkey = fkey;
     if (g_door_interact_t > 0.0f) g_door_interact_t = std::max(0.0f, g_door_interact_t - dt);
@@ -2315,22 +2592,31 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
             }
         }
 
-        // Re-assert GTA VI HUD/minimap hide every 20 ticks so GTA VI events can never bring the radar back!
-        set_gta_hud_visible(inv, false, ((g_hud_hide_tick++ % 20) == 0));
+        // Enforce GTA VI HUD & minimap hide EVERY tick in HL2 mode so radar never pops back up!
+        set_gta_hud_visible(inv, false, true);
 
-        // 2. Hide Jason/Lucia AND their weapon + safe Alt-Tab return grace (never dies from fall height on Alt-Tab!)
+        // 2. Hide Jason/Lucia AND their weapon + safe Alt-Tab / self-boost blast shield!
         if (g_was_unfocused) {
             g_was_unfocused = false;
             g_alttab_grace_t = 0.85f;
             ped.set_velocity({0.0f, 0.0f, 0.0f});
             g_move.state.initialized = false;
         }
-        if (g_alttab_grace_t > 0.0f) {
-            g_alttab_grace_t = std::max(0.0f, g_alttab_grace_t - dt);
-        }
+        if (g_alttab_grace_t > 0.0f) g_alttab_grace_t = std::max(0.0f, g_alttab_grace_t - dt);
+        if (g_blast_shield_t > 0.0f) g_blast_shield_t = std::max(0.0f, g_blast_shield_t - dt);
+        const bool shield_on = (g_alttab_grace_t > 0.0f || g_blast_shield_t > 0.0f);
         ped.freeze_entity_position(false);
-        player.set_invincible(g_alttab_grace_t > 0.0f);
+        player.set_invincible(shield_on);
+        ped.set_invincible(shield_on);
         ped.set_visible(false);
+        if (!g_law_init_done) {
+            g_law_init_done = true;
+            vise::game::Law law(inv);
+            law.set_all_law_ignore_ped(ped.handle(), false);
+            law.set_all_police_ignore_ped(ped.handle(), false);
+            law.suppress_law_detection_for_ped(ped.handle(), false);
+            law.suppress_law_reactions_to_ped(ped.handle(), false);
+        }
         ped.set_alpha(0, false);
         (void)inv.invoke_void(vise::natives::AUDIO::DISABLE_PED_PAIN_AUDIO, ped.handle(), true);
         (void)inv.invoke_void(vise::natives::WEAPON::HIDE_PED_WEAPON_FOR_SCRIPTED_CUTSCENE, ped.handle(), true);
@@ -2609,10 +2895,17 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
             }
 
             // Real physics momentum when jumping off (or walking off) a speeding car roof!
+            // Cap carry-off velocity on E-held props so standing on a prop gives controlled HL2 Prop-Climb (never orbit!)
             if (g_have_ground_ent && (!g_move.state.on_ground || g_move.state.jumped_this_tick)) {
-                g_move.state.velocity_hu.x += g_ground_ent_vel.x * g6hl2::kMetersToHu;
-                g_move.state.velocity_hu.y += g_ground_ent_vel.y * g6hl2::kMetersToHu;
-                g_move.state.velocity_hu.z += std::max(0.0f, g_ground_ent_vel.z * g6hl2::kMetersToHu);
+                vise::Vec3 carry_v = g_ground_ent_vel;
+                if (g_e_held_obj.valid() && vise::game::handles_equal(g_ground_ent, g_e_held_obj)) {
+                    float cl = vec_len(carry_v);
+                    if (cl > 5.2f) carry_v = vec_scale(carry_v, 5.2f / cl);
+                    carry_v.z = std::clamp(carry_v.z, 0.0f, 4.5f);
+                }
+                g_move.state.velocity_hu.x += carry_v.x * g6hl2::kMetersToHu;
+                g_move.state.velocity_hu.y += carry_v.y * g6hl2::kMetersToHu;
+                g_move.state.velocity_hu.z += std::max(0.0f, carry_v.z * g6hl2::kMetersToHu);
                 new_vel = {
                     g_move.state.velocity_hu.x * g6hl2::kHuToMeters,
                     g_move.state.velocity_hu.y * g6hl2::kHuToMeters,
@@ -2785,6 +3078,47 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
             }
         }
 
+        // 6b. HL2 +use (E key) Light Object Carrying + Controlled HL2 Prop-Climb (zero spinning, weapon holstered!)
+        if (g_e_held_obj.valid()) {
+            vise::game::Entity oe(inv, g_e_held_obj);
+            if (!oe.exists() || vise::game::handles_equal(g_e_held_obj, g_held_entity)) {
+                g_e_held_obj = {};
+            } else {
+                vise::Vec3 cur = oe.coords();
+                const bool standing_on_it = g_have_ground_ent && vise::game::handles_equal(g_ground_ent, g_e_held_obj);
+                if (standing_on_it) {
+                    // Authentic HL2 Prop-Climb: smoothly lift prop + player upward instead of launching to orbit!
+                    oe.set_has_gravity(false);
+                    float climb_vz = key_down(VK_SPACE) ? 4.6f : (cam_fwd.z > 0.15f ? 3.2f : 1.4f);
+                    oe.set_velocity({cam_fwd.x * 1.5f, cam_fwd.y * 1.5f, climb_vz});
+                    g_move.state.pos_m.z += climb_vz * dt * 0.85f;
+                    g_move.state.velocity_hu.z = std::max(g_move.state.velocity_hu.z, climb_vz * g6hl2::kMetersToHu * 0.5f);
+                } else {
+                    vise::Vec3 tgt = vec_add(cam_pos, vec_scale(cam_fwd, 1.65f));
+                    tgt.z -= 0.12f;
+                    vise::Vec3 diff = vec_sub(tgt, cur);
+                    if (vec_len(diff) > 5.0f) {
+                        oe.set_has_gravity(true);
+                        g_e_held_obj = {};
+                    } else {
+                        oe.set_has_gravity(false);
+                        // Stabilize orientation so dropped/spinning buckets NEVER spin forever in hands!
+                        float target_yaw = cam_rot.z + g_e_rel_yaw;
+                        float dyaw = target_yaw - g_e_cur_yaw;
+                        while (dyaw >  3.14159265f) dyaw -= 6.2831853f;
+                        while (dyaw < -3.14159265f) dyaw += 6.2831853f;
+                        g_e_cur_yaw += dyaw * std::clamp(dt * 10.0f, 0.0f, 1.0f);
+                        oe.set_rotation_rad({g_e_orig_pitch, g_e_orig_roll, g_e_cur_yaw}, 2, true);
+
+                        vise::Vec3 dv = vec_scale(diff, 13.0f);
+                        float vl = vec_len(dv);
+                        if (vl > 14.0f) dv = vec_scale(dv, 14.0f / vl);
+                        oe.set_velocity(dv);
+                    }
+                }
+            }
+        }
+
         // 7. RPG Laser Designator
         if (g_current_weapon == G6HL2_WEP_RPG && g_rpg_laser_on) {
             host_flags |= G6HL2_HOST_FLAG_RPG_LASER_ON;
@@ -2822,17 +3156,62 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
                 held_gren->on_ground = false;
                 held_gren->vel = vec_scale(cam_fwd, 2.5f);
                 push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_USE_OK, 0);
+            } else if (g_e_held_obj.valid()) {
+                vise::game::Entity oe(inv, g_e_held_obj);
+                if (oe.exists()) {
+                    oe.set_has_gravity(true);
+                    oe.set_velocity(vec_scale(cam_fwd, 2.2f));
+                }
+                g_e_held_obj = {};
+                push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_USE_OK, 0);
             } else if (near_gren) {
                 near_gren->held_by_e = true;
                 near_gren->on_ground = false;
                 held_gren = near_gren;
                 push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_USE_OK, 0);
             } else {
-                // Iconic HL2 +use deny sound (common/wpn_denyselect.wav) when pressing E with nothing usable!
-                push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_USE_DENY, 0);
+                // Check for a light physics object (box, crate, bucket, cone, chair, small trash bin) within 3.4m!
+                auto ohit = cast_cone_entity_ray(inv, world, cam_pos, cam_fwd, cam_right, cam_up, 3.4f, ped.handle());
+                if (!ohit.has_value()) {
+                    // Fallback with options=0 to catch small street bins & static-flagged movable props
+                    auto rh = world.raycast(cam_pos, vec_add(cam_pos, vec_scale(cam_fwd, 3.4f)), -1, ped.handle(), 0);
+                    if (rh.has_value() && rh->hit && rh->entity.valid() &&
+                        !vise::game::handles_equal(rh->entity, ped.handle())) {
+                        ohit = rh;
+                    }
+                }
+                if (ohit.has_value() && ohit->entity.valid() &&
+                    inv.call<bool>(vise::natives::ENTITY::IS_ENTITY_AN_OBJECT, ohit->entity) &&
+                    !inv.call<bool>(vise::natives::ENTITY::IS_ENTITY_A_VEHICLE, ohit->entity) &&
+                    !inv.call<bool>(vise::natives::ENTITY::IS_ENTITY_A_PED, ohit->entity) &&
+                    is_light_pickup_object(inv, ohit->entity)) {
+                    g_e_held_obj = ohit->entity;
+                    // Immediately stop any active mid-air spin on picked-up bucket/prop!
+                    for (auto sit = g_spin_props.begin(); sit != g_spin_props.end(); ) {
+                        if (vise::game::handles_equal(sit->handle, g_e_held_obj)) sit = g_spin_props.erase(sit);
+                        else ++sit;
+                    }
+                    vise::game::Entity oe(inv, g_e_held_obj);
+                    if (oe.exists()) {
+                        vise::Vec3 orot = oe.rotation_rad();
+                        g_e_orig_pitch = orot.x;
+                        g_e_orig_roll  = orot.y;
+                        g_e_cur_yaw    = orot.z;
+                        g_e_rel_yaw    = orot.z - cam_rot.z;
+                        oe.set_has_gravity(false);
+                    }
+                    push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_USE_OK, 0);
+                } else {
+                    // Iconic HL2 +use deny sound (common/wpn_denyselect.wav) when pressing E with nothing usable!
+                    push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_USE_DENY, 0);
+                }
             }
         }
         g_prev_e = ekey;
+
+        // Holster weapon viewmodel while carrying a prop/grenade with E (authentic Half-Life 2 +use feel!)
+        const bool carrying_with_e = g_e_held_obj.valid() || (held_gren != nullptr && g_current_weapon != G6HL2_WEP_PHYSCANNON);
+        set_viewmodel_holstered(carrying_with_e);
 
         if (g_menu_open) {
             if (lmb && !g_prev_lmb) {
@@ -2842,6 +3221,29 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
                 g_menu_open = false;
                 g_menu_timeout = 0.0f;
                 push_bridge_cmd(G6HL2_CMD_HL2_CANCEL_MENU, 0, 0);
+            }
+        } else if (g_e_held_obj.valid() && g_current_weapon != G6HL2_WEP_PHYSCANNON) {
+            if (lmb && !g_prev_lmb) {
+                vise::game::Entity oe(inv, g_e_held_obj);
+                if (oe.exists()) {
+                    oe.set_has_gravity(true);
+                    vise::Vec3 tv = vec_scale(cam_fwd, 10.5f);
+                    tv.z += 1.6f;
+                    oe.set_velocity(tv);
+                    add_thrown_spin(inv, g_e_held_obj, false);
+                }
+                g_e_held_obj = {};
+                g_pri_cd = 0.25f;
+                push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_USE_OK, 0);
+            } else if (rmb && !g_prev_rmb) {
+                vise::game::Entity oe(inv, g_e_held_obj);
+                if (oe.exists()) {
+                    oe.set_has_gravity(true);
+                    oe.set_velocity(vec_scale(cam_fwd, 2.0f));
+                }
+                g_e_held_obj = {};
+                g_sec_cd = 0.25f;
+                push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_USE_OK, 0);
             }
         } else if (held_gren && g_current_weapon != G6HL2_WEP_PHYSCANNON) {
             if (lmb && !g_prev_lmb) {
@@ -2950,6 +3352,12 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
         if (g_held_entity.valid() && (in_vehicle || dead)) {
             release_gravgun_entity(inv, ped.handle(), false, {});
         }
+        if (g_e_held_obj.valid() && (in_vehicle || dead || !g_hl2_active)) {
+            vise::game::Entity oe(inv, g_e_held_obj);
+            if (oe.exists()) oe.set_has_gravity(true);
+            g_e_held_obj = {};
+            set_viewmodel_holstered(false);
+        }
         if (g_crossbow_zoomed && (in_vehicle || dead || is_paused || !g_hl2_active)) {
             disable_crossbow_zoom(cam);
         }
@@ -2965,7 +3373,9 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
         for (auto it = g_spin_props.begin(); it != g_spin_props.end(); ) {
             it->age += dt;
             it->ttl -= dt;
-            if (it->ttl <= 0.0f || !it->handle.valid() || vise::game::handles_equal(it->handle, g_held_entity)) {
+            if (it->ttl <= 0.0f || !it->handle.valid() ||
+                vise::game::handles_equal(it->handle, g_held_entity) ||
+                vise::game::handles_equal(it->handle, g_e_held_obj)) {
                 it = g_spin_props.erase(it);
                 continue;
             }
@@ -3002,6 +3412,10 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
             }
 
             if (impacted) {
+                if (it->is_veh && ped_valid) {
+                    // Attribute thrown-vehicle crash noise to player_ped so nearby cops immediately notice you!
+                    fire.add_owned_explosion(ped.handle(), se.coords(), vise::game::ExplosionTag::DirAir, 0.0f, true, true, 0.0f);
+                }
                 it = g_spin_props.erase(it);
                 continue;
             }
@@ -3017,10 +3431,52 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
             it->have_prev = true;
             ++it;
         }
+
+        // Authentic HL2 Crossbow wall-pinning for shot NPCs!
+        for (auto it = g_pinned_peds.begin(); it != g_pinned_peds.end(); ) {
+            it->timer += dt;
+            if (it->timer >= it->max_t || !it->ped.valid()) {
+                if (it->ped.valid()) {
+                    vise::game::Entity pe(inv, it->ped);
+                    if (pe.exists()) pe.set_has_gravity(true);
+                }
+                it = g_pinned_peds.erase(it);
+                continue;
+            }
+            vise::game::Entity pe(inv, it->ped);
+            if (!pe.exists()) {
+                it = g_pinned_peds.erase(it);
+                continue;
+            }
+            if (!it->pinned) {
+                if (it->timer > 1.4f) {
+                    it = g_pinned_peds.erase(it);
+                    continue;
+                }
+                vise::Vec3 cur = pe.coords();
+                auto wh = world.raycast(cur, vec_add(cur, vec_scale(it->bolt_dir, 1.45f)), -1, it->ped, 4);
+                if (wh.has_value() && wh->hit && std::fabs(wh->normal.z) < 0.65f &&
+                    (!wh->entity.valid() || !vise::game::handles_equal(wh->entity, ped.handle()))) {
+                    it->pinned  = true;
+                    it->pin_pos = vec_add(wh->coords, vec_scale(wh->normal, 0.22f));
+                    pe.set_has_gravity(false);
+                    pe.set_velocity({0.0f, 0.0f, 0.0f});
+                    pe.set_coords(it->pin_pos, false, false, false, 0.0f);
+                    (void)inv.invoke_void(vise::natives::GRAPHICS::_ADD_BLOOD_POOL_AT_COORDS, wh->coords);
+                    push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_BULLET_IMPACT, static_cast<int32_t>(G6HL2_SURF_METAL));
+                }
+            } else {
+                pe.set_has_gravity(false);
+                pe.set_velocity({0.0f, 0.0f, 0.0f});
+                pe.set_coords(it->pin_pos, false, false, false, 0.0f);
+            }
+            ++it;
+        }
     }
 
     if (g_crossbow_zoomed) host_flags |= G6HL2_HOST_FLAG_ZOOMED;
     if (g_super_gravgun)   host_flags |= G6HL2_HOST_FLAG_SUPER_GRAVGUN;
+    if (g_menu_open)       host_flags |= G6HL2_HOST_FLAG_MENU_OPEN;
 
     // Publish state to hl2-bridge.exe
     if (g_shm) {
@@ -3063,6 +3519,20 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
             }
         }
         g_shm->overlay_proj_count = op_cnt;
+
+        // Publish continuous live [0..1] distance-attenuated volume for flying HL2 RPG rocket engine!
+        float rpg_vol = 0.0f;
+        if (!is_paused) {
+            vise::Vec3 lpos = cam.coords();
+            for (const auto& p : g_projectiles) {
+                if (p.kind == ProjKind::RpgRocket) {
+                    float d = vec_len(vec_sub(p.pos, lpos));
+                    float v = std::clamp(1.0f / (1.0f + d * 0.055f), 0.06f, 1.0f);
+                    rpg_vol = std::max(rpg_vol, v);
+                }
+            }
+        }
+        g_shm->rpg_rocket_vol = rpg_vol;
         g_shm->host_seq++;
     }
 
@@ -3110,8 +3580,36 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
 
     hs.decal_count = 0;
     hs.dissolve_count = 0;
+    hs.pinned_bolt_count = 0;
+    hs.frag_trail_count = 0;
     if (can_control) {
         vise::Vec3 cp = cam.coords();
+        for (const auto& p : g_projectiles) {
+            if (p.kind == ProjKind::FragGrenade && !p.held_by_e && !p.on_ground && p.trail_len >= 2 && hs.frag_trail_count < 4) {
+                auto& ft = hs.frag_trails[hs.frag_trail_count];
+                ft.pts = 0;
+                ft.dist = p.cam_dist;
+                for (int ti = 0; ti < p.trail_len; ++ti) {
+                    auto sp = hud.screen_position_from_world(p.trail[ti]);
+                    if (sp.has_value() && sp->x >= -0.2f && sp->x <= 1.2f && sp->y >= -0.2f && sp->y <= 1.2f) {
+                        ft.x[ft.pts] = sp->x;
+                        ft.y[ft.pts] = sp->y;
+                        ft.pts++;
+                    }
+                }
+                if (ft.pts >= 2) hs.frag_trail_count++;
+            }
+        }
+        for (const auto& pp : g_pinned_peds) {
+            if (!pp.pinned || hs.pinned_bolt_count >= 8) continue;
+            float dist = vec_len(vec_sub(pp.pin_pos, cp));
+            if (dist < 0.4f || dist > 60.0f) continue;
+            auto sp0 = hud.screen_position_from_world(vec_add(pp.pin_pos, vec_scale(pp.bolt_dir, 0.25f)));
+            auto sp1 = hud.screen_position_from_world(vec_sub(pp.pin_pos, vec_scale(pp.bolt_dir, 0.65f)));
+            if (sp0.has_value() && sp1.has_value() && sp0->x >= 0.0f && sp0->x <= 1.0f && sp0->y >= 0.0f && sp0->y <= 1.0f) {
+                hs.pinned_bolts[hs.pinned_bolt_count++] = {sp0->x, sp0->y, sp1->x, sp1->y, dist};
+            }
+        }
         for (const auto& d : g_decals) {
             if (hs.decal_count >= 48) break;
             float dist = vec_len(vec_sub(d.pos, cp));
@@ -3172,6 +3670,28 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* draw) {
     }
 
     if (!hs.active) return;
+
+    // 0a. Glowing heated Crossbow rebar bolts pinning NPCs to walls!
+    if (draw->draw_line) {
+        for (int i = 0; i < hs.pinned_bolt_count; ++i) {
+            const auto& pb = hs.pinned_bolts[i];
+            float sc = std::clamp(8.0f / std::max(pb.dist, 1.0f), 0.30f, 2.0f);
+            draw->draw_line(draw->ctx, pb.tx * W, pb.ty * H, pb.x * W, pb.y * H, 1.0f, 0.48f, 0.08f, 0.80f, 3.6f * sc);
+            draw->draw_line(draw->ctx, pb.tx * W, pb.ty * H, pb.x * W, pb.y * H, 1.0f, 0.90f, 0.55f, 0.96f, 1.4f * sc);
+        }
+        // Authentic HL2 glowing red ribbon trail behind thrown Frag Grenades!
+        for (int i = 0; i < hs.frag_trail_count; ++i) {
+            const auto& ft = hs.frag_trails[i];
+            float sc = std::clamp(8.5f / std::max(ft.dist, 1.0f), 0.35f, 2.0f);
+            for (int k = 0; k < ft.pts - 1; ++k) {
+                float frac = static_cast<float>(k + 1) / static_cast<float>(ft.pts);
+                draw->draw_line(draw->ctx, ft.x[k] * W, ft.y[k] * H, ft.x[k + 1] * W, ft.y[k + 1] * H,
+                                1.0f, 0.10f, 0.06f, 0.58f * frac, (2.0f + 4.5f * frac) * sc);
+                draw->draw_line(draw->ctx, ft.x[k] * W, ft.y[k] * H, ft.x[k + 1] * W, ft.y[k + 1] * H,
+                                1.0f, 0.48f, 0.32f, 0.72f * frac, (1.0f + 1.8f * frac) * sc);
+            }
+        }
+    }
 
     // 0b. Authentic HL2 AR2 Combine Ball Disintegration Sparks on dissolving NPCs!
     for (int i = 0; i < hs.dissolve_count; ++i) {
@@ -3279,7 +3799,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         return st;
     if (g_host)
         return VISE_ERR_ALREADY_REGISTERED;
-    if (const auto st = vise::fill_info(info, "GTA6-HL2-Mashup", "2.5.0", "qb9c");
+    if (const auto st = vise::fill_info(info, "GTA6-HL2-Mashup", "2.6.0", "qb9c");
         st != VISE_OK)
         return st;
 
@@ -3294,7 +3814,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         (void)host->register_hud(host->ctx, on_hud, nullptr, &g_hud_handle);
     }
 
-    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v2.5.0 initialized");
+    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v2.6.0 initialized");
     return VISE_OK;
 }
 
@@ -3323,6 +3843,6 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
         CloseHandle(g_shm_handle);
         g_shm_handle = nullptr;
     }
-    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v2.5.0 shutdown cleanly");
+    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v2.6.0 shutdown cleanly");
     g_host = vise::Host(nullptr);
 }

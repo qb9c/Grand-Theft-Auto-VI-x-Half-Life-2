@@ -50,6 +50,7 @@ typedef enum g6hl2_cmd_type {
     G6HL2_CMD_PLAY_HL2_SFX       = 15, // arg0 = g6hl2_sfx_id_t
     G6HL2_CMD_VIEWMODEL_FOV      = 16, // arg0 = fov (40..100) from HL2 console
     G6HL2_CMD_IMPULSE_101        = 17, // re-grant suit/weapons via HL2 console
+    G6HL2_CMD_SET_VIEWMODEL_VIS  = 18, // arg0 = 1 (show weapon) / 0 (holster during E-carry!)
     G6HL2_CMD_SHUTDOWN           = 99
 } g6hl2_cmd_type_t;
 
@@ -99,7 +100,9 @@ typedef enum g6hl2_sfx_id {
     G6HL2_SFX_GREN_TICK     = 24, // weapons/grenade/tick1.wav
     G6HL2_SFX_EXPLODE       = 25, // HL2 explode3..5
     G6HL2_SFX_AR2_BOUNCE    = 26, // energy_bounce1..2
-    G6HL2_SFX_AR2_EXPLODE   = 27  // energy_sing_explosion2
+    G6HL2_SFX_AR2_EXPLODE   = 27, // energy_sing_explosion2
+    G6HL2_SFX_RPG_VOL       = 28, // arg1 = 1..10 live distance volume for RPG ambient_generic
+    G6HL2_SFX_AMMO_PICKUP   = 29  // items/ammo_pickup.wav (impulse 101)
 } g6hl2_sfx_id_t;
 
 typedef struct g6hl2_overlay_proj {
@@ -132,7 +135,8 @@ enum {
     G6HL2_HOST_FLAG_GRAVGUN_HOLDING = 1u << 7, // Gravity Gun currently holding an entity
     G6HL2_HOST_FLAG_RPG_LASER_ON    = 1u << 8, // RPG laser guidance active
     G6HL2_HOST_FLAG_ZOOMED          = 1u << 9, // Crossbow zoom active
-    G6HL2_HOST_FLAG_SUPER_GRAVGUN   = 1u << 10 // Citadel Blue Super Gravity Gun active!
+    G6HL2_HOST_FLAG_SUPER_GRAVGUN   = 1u << 10, // Citadel Blue Super Gravity Gun active!
+    G6HL2_HOST_FLAG_MENU_OPEN       = 1u << 11  // HL2 top weapon selector menu is open
 };
 
 // Flags written by hl2-bridge.exe
@@ -190,7 +194,8 @@ typedef struct g6hl2_control_shm {
     volatile int32_t mouse_dy;         // cumulative 1:1 Raw Mouse Y delta
     uint32_t overlay_proj_count;
     g6hl2_overlay_proj_t overlay_projs[G6HL2_MAX_OVERLAY_PROJS];
-    uint32_t reserved[4];
+    float    rpg_rocket_vol;           // live [0..1] distance-attenuated RPG rocket engine volume
+    uint32_t reserved[3];
 } g6hl2_control_shm_t;
 
 #ifdef __cplusplus
