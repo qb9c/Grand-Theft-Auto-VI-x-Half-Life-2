@@ -891,6 +891,16 @@ static void draw_world_point_light(vise::game::NativeInvoker inv, vise::Vec3 pos
     (void)inv.invoke_void(vise::natives::GRAPHICS::DRAW_LIGHT_WITH_RANGE, pos, r, g, b, range, intensity);
 }
 
+static constexpr uint64_t kHashSetHudEnabled = 0xE51744387071BD00ULL; // Binary-verified 1.0.2.1 global HUD toggle ("b->")
+
+static void set_gta_hud_visible(vise::game::NativeInvoker inv, bool visible) {
+    if (visible && !g_minimap_hidden) return;
+    if (!visible && g_minimap_hidden) return;
+    (void)inv.invoke_void(kHashSetHudEnabled, visible);
+    vise::game::Map(inv).set_show_minimap_override(visible);
+    g_minimap_hidden = !visible;
+}
+
 static void restore_player_ped(vise::game::NativeInvoker inv, vise::game::Ped& ped) {
     if (!g_ped_hidden_by_us && !g_noclip) return;
     if (ped.valid() && ped.exists()) {
@@ -902,10 +912,7 @@ static void restore_player_ped(vise::game::NativeInvoker inv, vise::game::Ped& p
         (void)inv.invoke_void(vise::natives::AUDIO::DISABLE_PED_PAIN_AUDIO, ped.handle(), false);
         (void)inv.invoke_void(vise::natives::WEAPON::HIDE_PED_WEAPON_FOR_SCRIPTED_CUTSCENE, ped.handle(), false);
     }
-    if (g_minimap_hidden) {
-        vise::game::Map(inv).set_show_minimap_override(true);
-        g_minimap_hidden = false;
-    }
+    set_gta_hud_visible(inv, true);
     g_noclip = false;
     g_ped_hidden_by_us = false;
     g_move.state.initialized = false;
@@ -2121,9 +2128,9 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
             }
         }
 
-        // Hide GTA VI minimap in HL2 mode so only HL2 HUD shows on foot!
-        vise::game::Map(inv).set_show_minimap_override(false);
-        g_minimap_hidden = true;
+        // Hide GTA VI HUD, radar/minimap, gun icon & crosshair cleanly while in HL2 mode!
+        // Automatically restored on F3 OFF, vehicle entry, pause menu, death, or shutdown!
+        set_gta_hud_visible(inv, false);
 
         // 2. Hide Jason/Lucia AND their weapon + mute vanilla pain speech!
         ped.set_visible(false);
@@ -2767,8 +2774,7 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
         g_have_ground_ent = false;
         g_ground_ent = {};
         if (g_minimap_hidden && (in_vehicle || dead || !g_hl2_active || is_paused)) {
-            vise::game::Map(inv).set_show_minimap_override(true);
-            g_minimap_hidden = false;
+            set_gta_hud_visible(inv, true);
         }
         if (g_held_entity.valid() && (in_vehicle || dead)) {
             release_gravgun_entity(inv, ped.handle(), false, {});
@@ -3124,7 +3130,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         return st;
     if (g_host)
         return VISE_ERR_ALREADY_REGISTERED;
-    if (const auto st = vise::fill_info(info, "GTA6-HL2-Mashup", "2.2.0", "qb9c");
+    if (const auto st = vise::fill_info(info, "GTA6-HL2-Mashup", "2.2.1", "qb9c");
         st != VISE_OK)
         return st;
 
@@ -3139,7 +3145,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         (void)host->register_hud(host->ctx, on_hud, nullptr, &g_hud_handle);
     }
 
-    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v2.2.0 initialized");
+    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v2.2.1 initialized");
     return VISE_OK;
 }
 
@@ -3147,6 +3153,10 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
     if (g_host.get() != host)
         return;
 
+    if (g_minimap_hidden) {
+        vise::game::NativeInvoker inv(g_host);
+        set_gta_hud_visible(inv, true);
+    }
     if (vise_handle_valid(g_hud_handle) && host->unregister_hud) {
         (void)host->unregister_hud(host->ctx, g_hud_handle);
         g_hud_handle = {};
@@ -3164,6 +3174,6 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
         CloseHandle(g_shm_handle);
         g_shm_handle = nullptr;
     }
-    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v2.2.0 shutdown cleanly");
+    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v2.2.1 shutdown cleanly");
     g_host = vise::Host(nullptr);
 }
