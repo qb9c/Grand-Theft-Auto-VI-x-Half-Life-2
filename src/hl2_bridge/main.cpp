@@ -1039,26 +1039,60 @@ static void process_host_commands(BridgeState& st) {
             case G6HL2_SFX_FALL_PAIN:    wav = "player/pl_fallpain1.wav"; break;
             case G6HL2_SFX_SUIT_SPRINT:  wav = "player/suit_sprint.wav"; break;
             case G6HL2_SFX_CROWBAR_HIT: {
+                static int cb_var = 0;
+                int v = (++cb_var) & 3;
                 switch (sidx) {
-                case G6HL2_SURF_METAL:    wav = "weapons/crowbar/crowbar_impact1.wav"; break;
+                case G6HL2_SURF_METAL: {
+                    // Deep car-body sheet metal clang instead of harsh crowbar_impact1!
+                    static const char* kCarMetal[4] = {
+                        "physics/metal/metal_sheet_impact_hard6.wav",
+                        "physics/metal/metal_sheet_impact_hard7.wav",
+                        "physics/metal/metal_sheet_impact_hard8.wav",
+                        "physics/metal/metal_sheet_impact_hard2.wav"
+                    };
+                    wav = kCarMetal[v];
+                    break;
+                }
                 case G6HL2_SURF_DIRT:
                 case G6HL2_SURF_GRASS:
-                case G6HL2_SURF_SAND:     wav = "physics/surfaces/sand_impact_bullet1.wav"; break;
-                case G6HL2_SURF_WOOD:     wav = "physics/wood/wood_solid_impact_hard1.wav"; break;
-                case G6HL2_SURF_WATER:    wav = "player/footsteps/slosh2.wav"; break;
-                default:                  wav = "physics/concrete/concrete_impact_hard1.wav"; break;
+                case G6HL2_SURF_SAND:
+                    wav = "physics/surfaces/sand_impact_bullet" + std::to_string(v + 1) + ".wav";
+                    break;
+                case G6HL2_SURF_WOOD:
+                    wav = "physics/wood/wood_solid_impact_hard" + std::to_string((v % 3) + 1) + ".wav";
+                    break;
+                case G6HL2_SURF_WATER:
+                    wav = "player/footsteps/slosh" + std::to_string(v + 1) + ".wav";
+                    break;
+                default:
+                    // Crisp dry asphalt/concrete strike (NEVER heavy falling-brick concrete_impact_hard1!)
+                    wav = "physics/concrete/concrete_impact_bullet" + std::to_string(v + 1) + ".wav";
+                    break;
                 }
                 break;
             }
             case G6HL2_SFX_BULLET_IMPACT: {
+                static int bi_var = 0;
+                int v = (++bi_var) & 3;
                 switch (sidx) {
-                case G6HL2_SURF_METAL:    wav = "physics/metal/metal_solid_impact_bullet1.wav"; break;
+                case G6HL2_SURF_METAL:
+                    wav = (v & 1) ? "physics/metal/metal_sheet_impact_bullet1.wav"
+                                  : "physics/metal/metal_sheet_impact_bullet2.wav";
+                    break;
                 case G6HL2_SURF_DIRT:
                 case G6HL2_SURF_GRASS:
-                case G6HL2_SURF_SAND:     wav = "physics/surfaces/sand_impact_bullet2.wav"; break;
-                case G6HL2_SURF_WOOD:     wav = "physics/wood/wood_solid_impact_bullet1.wav"; break;
-                case G6HL2_SURF_WATER:    wav = "player/footsteps/slosh3.wav"; break;
-                default:                  wav = "physics/concrete/concrete_impact_bullet1.wav"; break;
+                case G6HL2_SURF_SAND:
+                    wav = "physics/surfaces/sand_impact_bullet" + std::to_string(v + 1) + ".wav";
+                    break;
+                case G6HL2_SURF_WOOD:
+                    wav = "physics/wood/wood_solid_impact_bullet" + std::to_string((v % 5) + 1) + ".wav";
+                    break;
+                case G6HL2_SURF_WATER:
+                    wav = "player/footsteps/slosh" + std::to_string(v + 1) + ".wav";
+                    break;
+                default:
+                    wav = "physics/concrete/concrete_impact_bullet" + std::to_string(v + 1) + ".wav";
+                    break;
                 }
                 break;
             }
