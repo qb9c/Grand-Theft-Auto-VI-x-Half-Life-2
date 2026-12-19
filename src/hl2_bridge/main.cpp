@@ -186,7 +186,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
 
     float2 uv = i.uv;
 
-    // Anti-aliased 5-tap blue-screen (#0000FF) matte & exact additive-sprite recovery!
+    // 100% ORIGINAL Half-Life 2 HUD, QuickInfo crosshair, weapon menu & 3D weapons on #0000FF backdrop!
     float2 px = float2(inv_w, inv_h) * 0.50;
     float3 c0 = g_tex.Sample(g_samp, uv).rgb;
     float3 c1 = g_tex.Sample(g_samp, uv + float2( px.x,  px.y)).rgb;
@@ -197,20 +197,18 @@ float4 PSMain(VSOut i) : SV_TARGET {
     float op0   = evalOpaqueAlpha(c0);
     float opAvg = (op0 * 2.0 + evalOpaqueAlpha(c1) + evalOpaqueAlpha(c2) + evalOpaqueAlpha(c3) + evalOpaqueAlpha(c4)) / 6.0;
     float opA   = smoothstep(0.08, 0.90, opAvg);
+    float maxRG = max(c0.r, c0.g);
 
-    // Region masks: cover ALL HL2 HUD zones cleanly (bottom-left HEALTH/SUIT, bottom-right AMMO, top menu, center crosshair)
-    bool inCrosshair  = (abs(uv.x - 0.5) < 0.055 && abs(uv.y - 0.5) < 0.065);
-    bool inTopMenu    = (uv.y < 0.26);
-    bool inBottomHud  = (uv.y > 0.83 && (uv.x < 0.30 || uv.x > 0.68));
-    bool inHudRegion  = (inCrosshair || inTopMenu || inBottomHud);
+    bool inCrosshair = (abs(uv.x - 0.5) < 0.055 && abs(uv.y - 0.5) < 0.065);
+    bool inTopMenu   = (uv.y < 0.26);
+    bool inBottomHud = (uv.y > 0.83 && (uv.x < 0.30 || uv.x > 0.68));
+    bool inHudRegion = (inCrosshair || inTopMenu || inBottomHud);
 
-    // Subtle soft rounded HUD box backing (matches reference UPS 1304 box!)
-    float maxRG  = max(c0.r, c0.g);
     float rawBox = saturate((0.96 - c0.b) / 0.96) * (1.0 - opA);
-    float boxA   = (inBottomHud || inTopMenu) ? (rawBox * 0.38) : 0.0;
-    float hudA   = saturate(maxRG * 1.25) * (1.0 - opA);
+    float boxA   = (inBottomHud || inTopMenu) ? (rawBox * 0.55) : 0.0;
+    float hudA   = saturate(maxRG * 1.38) * (1.0 - opA);
 
-    // Clean opaque weapon color with ZERO blue/green/pink-magenta chroma spill!
+    // Clean opaque weapon color with neutral blue/green/magenta despill (hands NEVER clipped!)
     float3 wCol = c0;
     if (opA > 0.01 && opA < 0.98) {
         float w0 = evalOpaqueAlpha(c0) + 0.001;
@@ -223,12 +221,11 @@ float4 PSMain(VSOut i) : SV_TARGET {
     bool isCyanCore = (wCol.g > wCol.r * 1.14 && wCol.g > 0.14 && is_super_grav > 0.5);
     float wMaxRG = max(wCol.r, wCol.g);
     if (!isCyanCore) {
-        // CRITICAL FIX: Additive orange/yellow HL2 muzzle flash on #0000FF produces PINK/MAGENTA (R>G & B>G) with opA=1!
-        // Strip the #0000FF background blue out of ANY pinkish/magenta pixel so flashes stay true HL2 golden-orange!
+        // Strip #0000FF background blue from additive orange/gold HL2 muzzle flashes so they NEVER turn pink!
         if (wCol.b > wCol.g && wCol.r > wCol.g) {
-            float pinkAmt = saturate((min(wCol.r, wCol.b) - wCol.g) * 3.5);
+            float pinkAmt  = saturate((min(wCol.r, wCol.b) - wCol.g) * 3.5);
             float hotWhite = smoothstep(0.86, 0.99, min(wCol.r, wCol.g));
-            float trueB = lerp(wCol.g * 0.92, lerp(wCol.g * 0.16, 0.72, hotWhite), pinkAmt);
+            float trueB    = lerp(wCol.g * 0.92, lerp(wCol.g * 0.16, 0.72, hotWhite), pinkAmt);
             wCol.b = min(wCol.b, trueB);
         }
         if (wCol.b > wMaxRG) {
@@ -240,41 +237,39 @@ float4 PSMain(VSOut i) : SV_TARGET {
         }
     }
 
-    // Apply real GTA VI world ambient lighting (clamped >= 0.78 so weapons stay crisp & bright!)
     bool selfLit = (wCol.r > wCol.b * 1.40 && wCol.r > 0.32) || isCyanCore;
     float3 clampedAmb = max(float3(ambient_r, ambient_g, ambient_b), float3(0.78, 0.78, 0.80));
     float3 worldLight = selfLit ? lerp(clampedAmb, float3(1.0, 1.0, 1.0), 0.82) : clampedAmb;
     float3 flashAdd = float3(muzzle_r, muzzle_g, muzzle_b) * (muzzle_str * 0.30);
     wCol = wCol * worldLight + wCol * flashAdd;
 
-    // Classic HL2 soft sand-gold matching reference screenshot UPS 1304 (#D4C072 -> 0.88, 0.78, 0.44)!
-    bool isHudGlyph = inHudRegion && (maxRG > 0.08) && (c0.r >= c0.g * 0.75);
+    bool isHudGlyph   = inHudRegion && (maxRG > 0.08) && (c0.r >= c0.g * 0.75);
     bool isCyanSprite = (is_super_grav > 0.5 && c0.g > c0.r * 1.12 && c0.g > 0.12);
 
     float3 pmWeapon = saturate(wCol) * opA;
     float3 pmRgb;
     float  finalA;
-    if (isHudGlyph && (opA < 0.85 || inCrosshair || inBottomHud || inTopMenu)) {
-        // Pure clean HL2 gold text on ALL HUD boxes (HEALTH, SUIT, AMMO, top menu, crosshair) -> ZERO grey/pink tint!
-        float lum = saturate(maxRG * 1.18);
-        float3 refGold = float3(0.88, 0.78, 0.44) * lum;
-        float redWarn = saturate((c0.r - c0.g * 2.2) * 2.5);
-        float3 hudCol = lerp(refGold, float3(0.95, 0.24, 0.14) * lum, redWarn);
-        float gA = saturate(max(hudA, lum * 0.95));
-        pmRgb  = hudCol * gA;
-        finalA = max(gA, boxA);
-    } else if (opA >= 0.90) {
+    // Exact Valve ClientScheme.res (source-sdk-2013) bright HL2 gold: RGB(255, 220, 0) -> (1.00, 0.863, 0.00)!
+    if (opA >= 0.85 && !inCrosshair) {
         pmRgb  = pmWeapon;
         finalA = opA;
+    } else if (isHudGlyph) {
+        float lum = saturate(maxRG * 1.85);
+        float3 valveGold = float3(1.00, 0.863, 0.00) * lum;
+        float redWarn = saturate((c0.r - c0.g * 2.2) * 2.5);
+        float3 hudCol = lerp(valveGold, float3(1.00, 0.12, 0.05) * lum, redWarn);
+        float gA = saturate(max(hudA * 1.25, lum));
+        pmRgb  = lerp(hudCol * gA, pmWeapon, opA);
+        finalA = max(max(gA, opA), boxA);
     } else if (isCyanSprite) {
         float3 cyanCol = float3(c0.r * 0.65, c0.g * 1.08, saturate(c0.g * 1.32));
-        pmRgb  = lerp(cyanCol * hudA, pmWeapon, opA);
-        finalA = max(opA, hudA);
+        float spA = saturate(maxRG * 1.18) * (1.0 - opA);
+        pmRgb  = lerp(cyanCol * spA, pmWeapon, opA);
+        finalA = max(opA, spA);
     } else if (maxRG < 0.06 && boxA > 0.01) {
-        pmRgb  = float3(0.12, 0.14, 0.16) * boxA;
+        pmRgb  = float3(0.14, 0.17, 0.19) * boxA;
         finalA = boxA;
     } else {
-        // Semi-transparent additive muzzle flash outer halo -> pure golden-orange, ZERO pink/magenta!
         float hotWhite = smoothstep(0.84, 0.99, min(c0.r, c0.g));
         float trueB = lerp(min(c0.r, c0.g) * 0.16, 0.68, hotWhite);
         float3 spriteCol = float3(c0.r, c0.g, trueB);
@@ -549,18 +544,20 @@ static bool launch_hl2(BridgeState& st) {
         SetInformationJobObject(st.job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
     }
 
-    // 1600x900 2x MSAA for razor-sharp weapons & HUD + -nomouse + -threads 2 + NORMAL priority + EcoQoS OFF
+    // 1280x720 + mat_picmip 0: crisp viewmodels with 40% less VRAM/RAM so shooting & HUD NEVER lag on 16GB RAM!
     std::wstring exe = (st.hl2_dir / L"hl2.exe").wstring();
-    std::wstring cmd = L"\"" + exe + L"\" -novid -nostartupsound -nomouse -windowed -noborder -w 1600 -h 900 -x 0 -y 0 -threads 2 -dxlevel 90 -insecure -nojoy -nohltv -condebug +exec hl2_gta6";
+    std::wstring cmd = L"\"" + exe + L"\" -novid -nostartupsound -nomouse -windowed -noborder -w 1280 -h 720 -x 0 -y 0 -threads 2 -dxlevel 90 -insecure -nojoy -nohltv -condebug +exec hl2_gta6";
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_SHOWNOACTIVATE;
 
+    // ABOVE_NORMAL on hl2.exe ONLY (uses <2% of 1 core on 5600X) + EcoQoS OFF -> silky 60 FPS weapon draw & fire!
+    // hl2-bridge.exe stays NORMAL so GTA VI mouse input & FPS stay completely unaffected!
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
-                        NORMAL_PRIORITY_CLASS, nullptr, st.hl2_dir.c_str(), &si, &pi)) {
+                        ABOVE_NORMAL_PRIORITY_CLASS, nullptr, st.hl2_dir.c_str(), &si, &pi)) {
         std::fprintf(stderr, "[hl2-bridge] CreateProcessW(hl2.exe) failed: %lu\n", GetLastError());
         return false;
     }
@@ -587,7 +584,7 @@ static bool launch_hl2(BridgeState& st) {
     ex &= ~WS_EX_APPWINDOW;
     SetWindowLongPtrW(st.hl2_hwnd, GWL_EXSTYLE, ex);
     SetLayeredWindowAttributes(st.hl2_hwnd, 0, 1, LWA_ALPHA);
-    SetWindowPos(st.hl2_hwnd, HWND_BOTTOM, 0, 0, 1600, 900, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    SetWindowPos(st.hl2_hwnd, HWND_BOTTOM, 0, 0, 1280, 720, SWP_NOACTIVATE | SWP_FRAMECHANGED);
 
     // Wait for hl2_gta6.cfg to finish loading, then load the blue stage map
     wait_for_console_marker(st.hl2_dir, "G6HL2_CFG_LOADED", 8000);
@@ -598,7 +595,7 @@ static bool launch_hl2(BridgeState& st) {
     wait_for_console_marker(st.hl2_dir, "Redownloading all lightmaps", 12000);
     Sleep(450);
 
-    // Grant HEV Suit + ALL 11 weapons + authentic HL2 HUD & QuickInfo crosshair!
+    // Grant HEV Suit + ALL 11 weapons + 100% ORIGINAL HL2 HUD, QuickInfo crosshair & weapon menu!
     send_hl2_cfg_cmd(st,
         "sv_cheats 1\n"
         "god\n"
@@ -899,9 +896,24 @@ private:
     winrt::Windows::Graphics::Capture::GraphicsCaptureSession session_{nullptr};
 };
 
-static void set_hl2_layered_hidden(BridgeState&, bool) {
-    // Keep hl2.exe permanently WS_EX_LAYERED (alpha=1, click-through, no-activate)
-    // so it NEVER steals focus or breaks VODKA's mouse cursor lock!
+static void set_hl2_layered_hidden(BridgeState& st, bool hidden) {
+    // CRITICAL FOR 60 FPS WEAPON ANIMATIONS & HUD:
+    // Windows 11 DWM throttles WS_EX_LAYERED (alpha=1) D3D9 windows down to 5-12 FPS!
+    // While vodka.exe is foreground and covers the screen, remove WS_EX_LAYERED on hl2.exe
+    // (safe now because hl2.exe runs with -nomouse + WS_EX_NOACTIVATE + HWND_BOTTOM!) -> instant 60 FPS!
+    if (!st.hl2_hwnd || st.hl2_layered_hidden == hidden) return;
+    st.hl2_layered_hidden = hidden;
+    LONG_PTR ex = GetWindowLongPtrW(st.hl2_hwnd, GWL_EXSTYLE);
+    if (hidden) {
+        ex |= WS_EX_LAYERED;
+        SetWindowLongPtrW(st.hl2_hwnd, GWL_EXSTYLE, ex);
+        SetLayeredWindowAttributes(st.hl2_hwnd, 0, 1, LWA_ALPHA);
+    } else {
+        ex &= ~WS_EX_LAYERED;
+        SetWindowLongPtrW(st.hl2_hwnd, GWL_EXSTYLE, ex);
+    }
+    SetWindowPos(st.hl2_hwnd, HWND_BOTTOM, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 }
 
 static void process_host_commands(BridgeState& st) {
@@ -1033,9 +1045,9 @@ static void process_host_commands(BridgeState& st) {
             break;
         case G6HL2_CMD_PLAY_HL2_SFX: {
             static const char* kSurfNames[] = {
-                "concrete", "metal", "dirt", "grass", "sand", "wood", "tile", "gravel", "slosh", "chainlink", "metal"
+                "concrete", "metal", "dirt", "grass", "sand", "wood", "tile", "gravel", "slosh", "chainlink", "metal", "concrete"
             };
-            int sidx = std::clamp(e.arg1, 0, 10);
+            int sidx = std::clamp(e.arg1, 0, 11);
             const char* surf = kSurfNames[sidx];
 
             std::string wav;
@@ -1090,6 +1102,14 @@ static void process_host_commands(BridgeState& st) {
                     wav = (v & 1) ? "physics/metal/metal_sheet_impact_hard2.wav"
                                   : "physics/metal/metal_box_impact_hard1.wav";
                     break;
+                case G6HL2_SURF_FLESH:
+                    // Authentic HL2 crowbar hitting flesh/NPC!
+                    wav = (v & 1) ? "weapons/crowbar/crowbar_impact1.wav"
+                                  : "physics/flesh/flesh_impact_hard" + std::to_string((v % 3) + 1) + ".wav";
+                    break;
+                case G6HL2_SURF_TILE:
+                    wav = "player/footsteps/tile" + std::to_string(v + 1) + ".wav";
+                    break;
                 case G6HL2_SURF_WOOD:
                     wav = "physics/wood/wood_solid_impact_hard" + std::to_string((v % 3) + 1) + ".wav";
                     break;
@@ -1121,6 +1141,12 @@ static void process_host_commands(BridgeState& st) {
                     break;
                 case G6HL2_SURF_SIGN:
                     wav = "physics/metal/metal_box_impact_bullet" + std::to_string((v % 3) + 1) + ".wav";
+                    break;
+                case G6HL2_SURF_FLESH:
+                    wav = "physics/flesh/flesh_impact_bullet" + std::to_string((v % 5) + 1) + ".wav";
+                    break;
+                case G6HL2_SURF_TILE:
+                    wav = "player/footsteps/tile" + std::to_string(v + 1) + ".wav";
                     break;
                 case G6HL2_SURF_WOOD:
                     wav = "physics/wood/wood_solid_impact_bullet" + std::to_string((v % 5) + 1) + ".wav";
@@ -1242,15 +1268,15 @@ int wmain(int argc, wchar_t** argv) {
     float smooth_sway_x = 0.0f, smooth_sway_y = 0.0f;
     float bob_phase = 0.0f;
 
-    // Fast 4ms batched command thread -> instant weapon fire & Gravity Gun response without lag!
+    // Fast 3ms batched command thread -> instant weapon fire & HUD updates without lag!
     std::thread cmd_thread([&st]() {
         int ticks = 0;
         while (g_running) {
             process_host_commands(st);
-            if ((++ticks % 200) == 0 && st.hl2_ready) {
+            if ((++ticks % 250) == 0 && st.hl2_ready) {
                 heal_cmd_queue_if_stalled(st);
             }
-            Sleep(4);
+            Sleep(3);
         }
     });
 

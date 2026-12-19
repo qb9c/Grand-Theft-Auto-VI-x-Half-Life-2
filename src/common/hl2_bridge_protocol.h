@@ -62,8 +62,9 @@ typedef enum g6hl2_surface_id {
     G6HL2_SURF_TILE     = 6, // interiors, tile, marble
     G6HL2_SURF_GRAVEL    = 7, // gravel, rocks
     G6HL2_SURF_WATER     = 8, // puddles, shallow water (slosh)
-    G6HL2_SURF_CHAINLINK = 9, // chainlink metal fences / gates
-    G6HL2_SURF_SIGN      = 10 // street signs / hollow metal poles
+    G6HL2_SURF_CHAINLINK = 9,  // chainlink metal fences / gates
+    G6HL2_SURF_SIGN      = 10, // street signs / hollow metal poles
+    G6HL2_SURF_FLESH     = 11  // NPC / flesh impacts
 } g6hl2_surface_id_t;
 
 typedef enum g6hl2_sfx_id {
