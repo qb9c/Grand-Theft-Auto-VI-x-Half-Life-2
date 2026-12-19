@@ -73,9 +73,14 @@ typedef enum g6hl2_sfx_id {
     G6HL2_SFX_SUIT_SPRINT  = 8,
     G6HL2_SFX_CROWBAR_HIT  = 9,
     G6HL2_SFX_PAIN         = 10,
-    G6HL2_SFX_NOCLIP       = 11,
-    G6HL2_SFX_SUPER_CHARGE = 12,
-    G6HL2_SFX_SUPER_ZAP    = 13
+    G6HL2_SFX_NOCLIP        = 11,
+    G6HL2_SFX_SUPER_CHARGE  = 12,
+    G6HL2_SFX_SUPER_ZAP     = 13,
+    G6HL2_SFX_BULLET_IMPACT = 14, // arg1 = g6hl2_surface_id_t
+    G6HL2_SFX_AR2_DISSOLVE  = 15, // Combine ball NPC disintegration sound
+    G6HL2_SFX_GRAV_HEAVY    = 16, // arg1 = 1 (car) / 2 (super-heavy plane/truck)
+    G6HL2_SFX_GRAV_PUNT     = 17, // arg1 = 0 (light) / 1 (heavy)
+    G6HL2_SFX_GRAV_DROP     = 18
 } g6hl2_sfx_id_t;
 
 typedef struct g6hl2_cmd_entry {

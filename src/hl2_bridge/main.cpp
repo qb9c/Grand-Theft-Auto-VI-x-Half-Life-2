@@ -160,7 +160,8 @@ SamplerState g_samp : register(s0);
 float evalOpaqueAlpha(float3 c) {
     float maxRG = max(c.r, c.g);
     float blueExcess = c.b - maxRG;
-    return 1.0 - smoothstep(0.14, 0.34, blueExcess);
+    // Tight matte removes ALL chroma-key halo around weapons & HUD edges
+    return 1.0 - smoothstep(0.08, 0.24, blueExcess);
 }
 
 float4 PSMain(VSOut i) : SV_TARGET {
@@ -178,19 +179,15 @@ float4 PSMain(VSOut i) : SV_TARGET {
         float ring  = smoothstep(0.42, 0.44, r);
         float dotC  = 1.0 - smoothstep(0.0035, 0.0065, r);
         float mask  = saturate(max(max(lineH, lineV), ring));
-        float3 col  = lerp(float3(0.0, 0.0, 0.0), float3(1.0, 0.58, 0.05), dotC);
+        float3 col  = lerp(float3(0.0, 0.0, 0.0), float3(0.95, 0.78, 0.28), dotC);
         float a     = saturate(max(mask * 0.92, dotC * 0.95));
         return float4(col * a, a);
     }
 
-    // EXACT 1:1 pixel mapping:
-    // - Real HL2 weapon arms NEVER detach from screen edges when turning camera!
-    // - Real HL2 [ . ] QuickInfo crosshair stays dead-center at (0.5, 0.5)!
-    // - Real HL2 HUD (HEALTH / SUIT / AMMO / 1-6 weapon menu) stays pixel-sharp!
     float2 uv = i.uv;
 
-    // Multi-tap anti-aliased blue-screen (#0000FF) matte & exact alpha recovery
-    float2 px = float2(inv_w, inv_h) * 0.55;
+    // Anti-aliased 5-tap blue-screen (#0000FF) matte & exact alpha recovery
+    float2 px = float2(inv_w, inv_h) * 0.50;
     float3 c0 = g_tex.Sample(g_samp, uv).rgb;
     float3 c1 = g_tex.Sample(g_samp, uv + float2( px.x,  px.y)).rgb;
     float3 c2 = g_tex.Sample(g_samp, uv + float2(-px.x,  px.y)).rgb;
@@ -199,18 +196,23 @@ float4 PSMain(VSOut i) : SV_TARGET {
 
     float op0   = evalOpaqueAlpha(c0);
     float opAvg = (op0 * 2.0 + evalOpaqueAlpha(c1) + evalOpaqueAlpha(c2) + evalOpaqueAlpha(c3) + evalOpaqueAlpha(c4)) / 6.0;
-    float opA   = smoothstep(0.06, 0.94, opAvg);
+    float opA   = smoothstep(0.10, 0.92, opAvg);
 
-    // Exact recovery on pure blue #0000FF stage:
-    // 1) Translucent black HL2 HUD boxes darken blue from 1.0 -> (1 - boxA) with R=G=0
-    // 2) Amber HL2 HUD / [ . ] crosshair / weapon icons have R >= G (B_fg = 0) -> rich golden-yellow!
-    // 3) Citadel Blue Super Gravity Gun glow/arcs have G > R*1.12 -> preserve vibrant electric cyan-blue!
+    // Region masks: distinguish genuine HL2 HUD regions (bottom edges, top weapon menu, center crosshair)
+    // from weapon sprites / muzzle flashes (which stay 100% original unshifted color!)
+    bool inCrosshair  = (abs(uv.x - 0.5) < 0.055 && abs(uv.y - 0.5) < 0.065);
+    bool inTopMenu    = (uv.y < 0.26);
+    bool inBottomHud  = (uv.y > 0.865 && (uv.x < 0.26 || uv.x > 0.72));
+    bool inHudRegion  = (inCrosshair || inTopMenu || inBottomHud);
+
+    // Subtle translucent HUD box (very clean & open like reference HL2 HUD, no heavy dark bricks!)
     float maxRG  = max(c0.r, c0.g);
-    float boxA   = saturate((0.965 - c0.b) / 0.965 * 1.25) * (1.0 - opA);
-    float hudA   = saturate(maxRG * 1.22) * (1.0 - opA);
+    float rawBox = saturate((0.96 - c0.b) / 0.96) * (1.0 - opA);
+    float boxA   = (inBottomHud || inTopMenu) ? (rawBox * 0.16) : 0.0;
+    float hudA   = saturate(maxRG * 1.18) * (1.0 - opA);
     float alpha  = saturate(max(opA, max(boxA, hudA)));
 
-    // Clean opaque weapon color with edge anti-aliasing, blue despill & LIVE GTA VI WORLD LIGHTING!
+    // Clean opaque weapon color with neutral blue/green edge despill (ZERO green or blue fringe!)
     float3 wCol = c0;
     if (opA > 0.01 && opA < 0.98) {
         float w0 = evalOpaqueAlpha(c0) + 0.001;
@@ -220,81 +222,81 @@ float4 PSMain(VSOut i) : SV_TARGET {
         float w4 = evalOpaqueAlpha(c4);
         wCol = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4) / (w0 + w1 + w2 + w3 + w4);
     }
-    bool isCyanCore = (wCol.g > wCol.r * 1.15 && wCol.g > 0.16 && is_super_grav > 0.5);
     float wMaxRG = max(wCol.r, wCol.g);
-    float wBlueEx = wCol.b - wMaxRG;
-    if (!isCyanCore && wCol.b > wMaxRG) {
-        float spill = smoothstep(0.01, 0.16, wBlueEx);
-        wCol.b = lerp(wCol.b, wMaxRG * 0.95, spill);
+    // Hard-remove any leftover blue chroma spill
+    if (wCol.b > wMaxRG) {
+        wCol.b = min(wCol.b, wMaxRG * 0.94);
+    }
+    // Remove accidental green tint on dark neutral metal edges
+    float rgDiff = wCol.g - max(wCol.r, wCol.b);
+    if (rgDiff > 0.02 && wCol.g < 0.45 && opA < 0.95) {
+        wCol.g -= rgDiff * 0.75;
     }
 
-    // Apply real GTA VI world ambient lighting (day/sunset/night/indoors) + live muzzle flash illumination!
-    // Keep self-illuminated orange/cyan weapon cores glowing brightly even at night!
-    bool selfLit = (wCol.r > wCol.b * 1.45 && wCol.r > 0.35) || isCyanCore;
-    float3 worldLight = selfLit ? lerp(float3(ambient_r, ambient_g, ambient_b), float3(1.0, 1.0, 1.0), 0.72)
+    // Apply real GTA VI world ambient lighting (day/sunset/night/indoors) + live muzzle flash illumination
+    bool selfLit = (wCol.r > wCol.b * 1.45 && wCol.r > 0.35);
+    float3 worldLight = selfLit ? lerp(float3(ambient_r, ambient_g, ambient_b), float3(1.0, 1.0, 1.0), 0.78)
                                 : float3(ambient_r, ambient_g, ambient_b);
-    float3 flashAdd = float3(muzzle_r, muzzle_g, muzzle_b) * (muzzle_str * 0.55);
+    float3 flashAdd = float3(muzzle_r, muzzle_g, muzzle_b) * (muzzle_str * 0.45);
     wCol = wCol * worldLight + wCol * flashAdd;
 
-    // Strict separation between REAL yellow/cyan HL2 HUD pixels and grey/metallic weapon edges!
-    // Prevents ANY green/yellow outline around weapons!
-    bool isYellowHud = (c0.r > c0.g * 1.05 && c0.r > 0.10);
-    bool isCyanHud   = (c0.g > c0.r * 1.15 && c0.g > 0.15 && is_super_grav > 0.5);
+    // Gentle classic HL2 warm amber-gold (#E8BC4A) ONLY on real HL2 HUD/crosshair/menu!
+    // Weapon muzzle sprites keep their exact original HL2 colors!
+    bool isHudGlyph = inHudRegion && (c0.r > 0.12 && c0.r >= c0.g * 0.95);
 
     float3 pmWeapon = saturate(wCol) * opA;
     float3 pmRgb;
     float  finalA;
-    if (opA >= 0.92) {
+    if (opA >= 0.92 && !inCrosshair) {
         pmRgb  = pmWeapon;
         finalA = opA;
-    } else if (isCyanHud) {
-        pmRgb  = float3(c0.r * 0.85, c0.g * 1.15, c0.b * 1.10) * hudA;
-        finalA = alpha;
-    } else if (isYellowHud) {
-        // Pure crisp classic HL2 Yellow (#FFE00A) ONLY on genuine HL2 HUD/crosshair/menu pixels!
-        float yR = saturate(pow(max(c0.r, 0.0), 0.88) * 1.12);
-        float yG = saturate(pow(max(c0.g, 0.0), 0.78) * 1.18);
-        float yB = saturate(min(yR, yG) * 0.05);
-        pmRgb  = lerp(float3(yR, yG, yB), pmWeapon, opA);
-        finalA = alpha;
-    } else if (maxRG < 0.06 && boxA > 0.02) {
-        // Pure translucent black HL2 HUD box (zero color tint!)
+    } else if (isHudGlyph) {
+        // Soft authentic Valve HL2 warm gold (matches reference screenshot, never neon-yellow!)
+        float lum = saturate(max(c0.r, c0.g) * 1.05);
+        float3 refGold = float3(0.95, 0.78, 0.28) * lum;
+        // Preserve red low-ammo / low-health warning tint when G is very low relative to R
+        float redWarn = saturate((c0.r - c0.g * 2.2) * 2.5);
+        float3 hudCol = lerp(refGold, float3(0.95, 0.22, 0.12) * lum, redWarn);
+        pmRgb  = lerp(hudCol * hudA, pmWeapon, opA);
+        finalA = max(hudA, max(opA, boxA));
+    } else if (maxRG < 0.06 && boxA > 0.01) {
         pmRgb  = float3(0.0, 0.0, 0.0);
         finalA = boxA;
     } else {
-        // Anti-aliased weapon silhouette edge: use pure despilled weapon color -> ZERO green outline!
-        pmRgb  = pmWeapon;
-        finalA = opA;
+        // Weapon silhouette & original weapon muzzle sprites (zero yellow shift!)
+        float3 spriteCol = saturate(c0);
+        spriteCol.b = min(spriteCol.b, max(spriteCol.r, spriteCol.g) * 0.92);
+        pmRgb  = lerp(spriteCol * hudA, pmWeapon, opA);
+        finalA = max(opA, hudA);
     }
+
+    // Keep GTA VI bottom-center subtitles readable if a wide weapon clips into the subtitle band
+    if (!inBottomHud && !inCrosshair && !inTopMenu) {
+        float subX = smoothstep(0.20, 0.27, uv.x) * (1.0 - smoothstep(0.73, 0.80, uv.x));
+        float subY = smoothstep(0.78, 0.82, uv.y) * (1.0 - smoothstep(0.90, 0.94, uv.y));
+        float subMask = subX * subY;
+        if (subMask > 0.01) {
+            float fade = lerp(1.0, 0.12, subMask);
+            pmRgb  *= fade;
+            finalA *= fade;
+        }
+    }
+
     float4 outCol = float4(saturate(pmRgb), saturate(finalA));
 
-    // Original-style Gravity Gun barrel/core glow right around the muzzle prongs!
+    // Classic orange Gravity Gun barrel/core glow right around the muzzle prongs (no blue super mode!)
     if (is_gravgun > 0.5) {
         float2 muzzle = float2(0.625, 0.715);
         float2 md = (i.uv - muzzle) * float2(1.7778, 1.0);
         float mr = length(md);
-        float pulse = 0.82 + 0.18 * sin(time_sec * 16.0);
-        float baseGlow = (0.20 + grav_hold * 0.35 + grav_flash * 0.65) * pulse;
-        float coreHalo = (1.0 - smoothstep(0.015, 0.13 + grav_hold * 0.06 + grav_flash * 0.14, mr)) * baseGlow;
-        float hotCenter = (1.0 - smoothstep(0.005, 0.045, mr)) * (0.18 + grav_hold * 0.35 + grav_flash * 0.60);
+        float pulse = 0.84 + 0.16 * sin(time_sec * 16.0);
+        float baseGlow = (0.16 + grav_hold * 0.30 + grav_flash * 0.55) * pulse;
+        float coreHalo = (1.0 - smoothstep(0.015, 0.11 + grav_hold * 0.05 + grav_flash * 0.12, mr)) * baseGlow;
+        float hotCenter = (1.0 - smoothstep(0.005, 0.040, mr)) * (0.14 + grav_hold * 0.28 + grav_flash * 0.50);
         float ga = saturate(coreHalo + hotCenter);
-        float3 gTint = (is_super_grav > 0.5)
-            ? float3(0.28, 0.78, 1.00)  // Citadel Blue Super Gravity Gun!
-            : float3(1.00, 0.58, 0.10); // Classic HL2 Orange Gravity Gun!
+        float3 gTint = float3(1.00, 0.62, 0.14);
         outCol.rgb = saturate(outCol.rgb + gTint * ga);
-        outCol.a   = saturate(max(outCol.a, ga * 0.78));
-    }
-
-    // RPG red laser designator dot
-    if (laser_on > 0.5) {
-        float2 ld = (i.uv - float2(laser_x, laser_y)) * float2(1.7778, 1.0);
-        float lr = length(ld);
-        float core = 1.0 - smoothstep(0.0025, 0.0055, lr);
-        float halo = (1.0 - smoothstep(0.004, 0.018, lr)) * 0.45;
-        float la = saturate(core + halo);
-        float3 lcol = float3(1.0, 0.12, 0.08) * la;
-        outCol.rgb = lcol + outCol.rgb * (1.0 - la);
-        outCol.a   = saturate(la + outCol.a * (1.0 - la));
+        outCol.a   = saturate(max(outCol.a, ga * 0.72));
     }
 
     return outCol;
@@ -534,10 +536,9 @@ static bool launch_hl2(BridgeState& st) {
         SetInformationJobObject(st.job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
     }
 
-    // 1280x720 no-MSAA + -nomouse (NEVER touches/pulls mouse cursor!) + -threads 2 + NORMAL priority + EcoQoS OFF
-    // Keeping NORMAL priority prevents hl2.exe from ever competing with vodka.exe for CPU/mouse input!
+    // 1600x900 2x MSAA for razor-sharp weapons & HUD + -nomouse + -threads 2 + NORMAL priority + EcoQoS OFF
     std::wstring exe = (st.hl2_dir / L"hl2.exe").wstring();
-    std::wstring cmd = L"\"" + exe + L"\" -novid -nostartupsound -nomouse -windowed -noborder -w 1280 -h 720 -x 0 -y 0 -threads 2 -dxlevel 90 -insecure -nojoy -nohltv -condebug +exec hl2_gta6";
+    std::wstring cmd = L"\"" + exe + L"\" -novid -nostartupsound -nomouse -windowed -noborder -w 1600 -h 900 -x 0 -y 0 -threads 2 -dxlevel 90 -insecure -nojoy -nohltv -condebug +exec hl2_gta6";
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -573,7 +574,7 @@ static bool launch_hl2(BridgeState& st) {
     ex &= ~WS_EX_APPWINDOW;
     SetWindowLongPtrW(st.hl2_hwnd, GWL_EXSTYLE, ex);
     SetLayeredWindowAttributes(st.hl2_hwnd, 0, 1, LWA_ALPHA);
-    SetWindowPos(st.hl2_hwnd, HWND_BOTTOM, 0, 0, 1280, 720, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    SetWindowPos(st.hl2_hwnd, HWND_BOTTOM, 0, 0, 1600, 900, SWP_NOACTIVATE | SWP_FRAMECHANGED);
 
     // Wait for hl2_gta6.cfg to finish loading, then load the blue stage map
     wait_for_console_marker(st.hl2_dir, "G6HL2_CFG_LOADED", 8000);
@@ -906,7 +907,8 @@ static void process_host_commands(BridgeState& st) {
         case G6HL2_CMD_SELECT_WEAPON:
             if (e.arg0 >= 0 && e.arg0 < G6HL2_WEP_COUNT) {
                 st.current_weapon = e.arg0;
-                batch += std::string("sv_cheats 1\ngive item_suit\nimpulse 101\nuse ") + kWeaponClasses[e.arg0] + "\n";
+                // Do NOT run impulse 101 here — it would reset HL2's HEALTH HUD back to 100!
+                batch += std::string("use ") + kWeaponClasses[e.arg0] + "\n";
             }
             break;
         case G6HL2_CMD_PRIMARY_FIRE:
@@ -947,22 +949,35 @@ static void process_host_commands(BridgeState& st) {
             break;
         case G6HL2_CMD_GRAVGUN_HOLD:
             if (e.arg0) {
+                // Keep claws firmly open while holding: spawn invisible hold prop right at eye level and hold +attack2
                 batch += "setang 0 0 0\nent_fire g6_hold_prop Kill\nent_fire g6_hold_tmpl ForceSpawn\n";
-                schedule_hl2_cmd(st, 45, "ent_fire g6_hold_prop EnableMotion\n+attack2");
-                schedule_hl2_cmd(st, 130, "-attack2");
+                schedule_hl2_cmd(st, 35, "ent_fire g6_hold_prop EnableMotion\n+attack2");
+                schedule_hl2_cmd(st, 120, "-attack2");
+                if (e.arg1 == 2) {
+                    batch += "playvol physics/metal/metal_box_strain1.wav 1.0\nplayvol weapons/physcannon/physcannon_tooheavy.wav 0.85\n";
+                } else if (e.arg1 == 1) {
+                    batch += "playvol physics/metal/metal_solid_impact_hard1.wav 0.95\nplayvol weapons/physcannon/physcannon_pickup.wav 0.90\n";
+                } else {
+                    batch += "playvol weapons/physcannon/physcannon_pickup.wav 0.95\n";
+                }
             } else {
-                batch += "+attack2\n";
-                schedule_hl2_cmd(st, 80, "-attack2\nent_fire g6_hold_prop Kill");
+                batch += "+attack2\nplayvol weapons/physcannon/physcannon_drop.wav 0.95\n";
+                schedule_hl2_cmd(st, 60, "-attack2\nent_fire g6_hold_prop Kill");
             }
             break;
         case G6HL2_CMD_GRAVGUN_PUNT:
+            // Always play full un-cut original HL2 Gravity Gun punt sound!
+            batch += "playvol weapons/physcannon/superphys_launch1.wav 1.0\n";
+            if (e.arg1 >= 1) {
+                batch += "playvol physics/metal/metal_solid_impact_hard4.wav 0.95\n";
+            }
             if (e.arg0 == 2) {
                 batch += "+attack\n";
-                schedule_hl2_cmd(st, 90, "-attack\nent_fire g6_hold_prop Kill");
+                schedule_hl2_cmd(st, 75, "-attack\nent_fire g6_hold_prop Kill");
             } else {
                 batch += "setang 0 0 0\nent_fire g6_hold_prop Kill\nent_fire g6_hold_tmpl ForceSpawn\n";
-                schedule_hl2_cmd(st, 40, "ent_fire g6_hold_prop EnableMotion\n+attack");
-                schedule_hl2_cmd(st, 125, "-attack\nent_fire g6_hold_prop Kill");
+                schedule_hl2_cmd(st, 30, "ent_fire g6_hold_prop EnableMotion\n+attack");
+                schedule_hl2_cmd(st, 105, "-attack\nent_fire g6_hold_prop Kill");
             }
             break;
         case G6HL2_CMD_GRAVGUN_DRYFIRE:
@@ -1029,11 +1044,38 @@ static void process_host_commands(BridgeState& st) {
                 break;
             case G6HL2_SFX_FALL_PAIN:    wav = "player/pl_fallpain1.wav"; break;
             case G6HL2_SFX_SUIT_SPRINT:  wav = "player/suit_sprint.wav"; break;
-            case G6HL2_SFX_CROWBAR_HIT:  wav = "weapons/crowbar/crowbar_impact1.wav"; break;
-            case G6HL2_SFX_PAIN:         wav = "player/pl_pain5.wav"; break;
-            case G6HL2_SFX_NOCLIP:       wav = "buttons/blip1.wav"; break;
-            case G6HL2_SFX_SUPER_CHARGE: wav = "weapons/physcannon/physcannon_charge.wav"; break;
-            case G6HL2_SFX_SUPER_ZAP:    wav = "weapons/physcannon/superphys_small_zap1.wav"; break;
+            case G6HL2_SFX_CROWBAR_HIT: {
+                switch (sidx) {
+                case G6HL2_SURF_METAL:    wav = "weapons/crowbar/crowbar_impact1.wav"; break;
+                case G6HL2_SURF_DIRT:
+                case G6HL2_SURF_GRASS:
+                case G6HL2_SURF_SAND:     wav = "physics/surfaces/sand_impact_bullet1.wav"; break;
+                case G6HL2_SURF_WOOD:     wav = "physics/wood/wood_solid_impact_hard1.wav"; break;
+                case G6HL2_SURF_WATER:    wav = "player/footsteps/slosh2.wav"; break;
+                default:                  wav = "physics/concrete/concrete_impact_hard1.wav"; break;
+                }
+                break;
+            }
+            case G6HL2_SFX_BULLET_IMPACT: {
+                switch (sidx) {
+                case G6HL2_SURF_METAL:    wav = "physics/metal/metal_solid_impact_bullet1.wav"; break;
+                case G6HL2_SURF_DIRT:
+                case G6HL2_SURF_GRASS:
+                case G6HL2_SURF_SAND:     wav = "physics/surfaces/sand_impact_bullet2.wav"; break;
+                case G6HL2_SURF_WOOD:     wav = "physics/wood/wood_solid_impact_bullet1.wav"; break;
+                case G6HL2_SURF_WATER:    wav = "player/footsteps/slosh3.wav"; break;
+                default:                  wav = "physics/concrete/concrete_impact_bullet1.wav"; break;
+                }
+                break;
+            }
+            case G6HL2_SFX_AR2_DISSOLVE:  wav = "weapons/physcannon/energy_disintegrate4.wav"; break;
+            case G6HL2_SFX_GRAV_HEAVY:    wav = (e.arg1 >= 2) ? "physics/metal/metal_box_strain1.wav" : "physics/metal/metal_solid_impact_hard1.wav"; break;
+            case G6HL2_SFX_GRAV_PUNT:     wav = "weapons/physcannon/superphys_launch1.wav"; break;
+            case G6HL2_SFX_GRAV_DROP:     wav = "weapons/physcannon/physcannon_drop.wav"; break;
+            case G6HL2_SFX_PAIN:          wav = "player/pl_pain5.wav"; break;
+            case G6HL2_SFX_NOCLIP:        wav = "buttons/blip1.wav"; break;
+            case G6HL2_SFX_SUPER_CHARGE:  wav = "weapons/physcannon/physcannon_charge.wav"; break;
+            case G6HL2_SFX_SUPER_ZAP:     wav = "weapons/physcannon/superphys_small_zap1.wav"; break;
             default: break;
             }
             if (!wav.empty()) {
@@ -1134,17 +1176,21 @@ int wmain(int argc, wchar_t** argv) {
     float smooth_sway_x = 0.0f, smooth_sway_y = 0.0f;
     float bob_phase = 0.0f;
 
-    // Dedicated 14ms batched command thread (~70 Hz max cfg rate -> fast response, never outruns hl2.exe!)
+    // Fast 4ms batched command thread -> instant weapon fire & Gravity Gun response without lag!
     std::thread cmd_thread([&st]() {
         int ticks = 0;
         while (g_running) {
             process_host_commands(st);
-            if ((++ticks % 60) == 0 && st.hl2_ready) {
+            if ((++ticks % 200) == 0 && st.hl2_ready) {
                 heal_cmd_queue_if_stalled(st);
             }
-            Sleep(14);
+            Sleep(4);
         }
     });
+
+    // Track vodka.exe lifecycle so hl2.exe & hl2-bridge.exe auto-exit immediately when GTA VI closes!
+    HANDLE vodka_proc = nullptr;
+    DWORD  vodka_pid_tracked = 0;
 
     MSG msg{};
     while (g_running) {
@@ -1154,6 +1200,10 @@ int wmain(int argc, wchar_t** argv) {
         }
 
         if (WaitForSingleObject(st.hl2_proc, 0) == WAIT_OBJECT_0) break;
+        if (vodka_proc && WaitForSingleObject(vodka_proc, 0) == WAIT_OBJECT_0) {
+            std::printf("[hl2-bridge] GTA VI (vodka.exe) exited — shutting down HL2 cleanly.\n");
+            break;
+        }
 
         auto now = std::chrono::steady_clock::now();
         float elapsed_s = std::chrono::duration<float>(now - start_tp).count();
@@ -1190,6 +1240,14 @@ int wmain(int argc, wchar_t** argv) {
         bool show_overlay = false;
         HWND vodka_hwnd = find_vodka_hwnd(st.shm);
         g_global_vodka_hwnd.store(vodka_hwnd, std::memory_order_relaxed);
+        if (!vodka_proc && vodka_hwnd) {
+            DWORD vpid = 0;
+            GetWindowThreadProcessId(vodka_hwnd, &vpid);
+            if (vpid != 0 && vpid != vodka_pid_tracked) {
+                vodka_proc = OpenProcess(SYNCHRONIZE, FALSE, vpid);
+                vodka_pid_tracked = vpid;
+            }
+        }
 
         if (st.debug_show_always) {
             g_vodka_is_fg.store(false, std::memory_order_relaxed);
@@ -1273,8 +1331,10 @@ int wmain(int argc, wchar_t** argv) {
         st.shm->bridge_flags = bflags;
         st.shm->bridge_seq++;
 
-        Sleep(show_overlay ? 6 : 25); // 160 Hz WGC poll, only Presents on new HL2 frame (<=60 FPS GPU load!)
+        Sleep(show_overlay ? 4 : 25); // crisp 90 Hz overlay capture, only Presents when HL2 updates frame!
     }
+
+    if (vodka_proc) CloseHandle(vodka_proc);
 
     std::printf("[hl2-bridge] Shutting down...\n");
     g_running = false;

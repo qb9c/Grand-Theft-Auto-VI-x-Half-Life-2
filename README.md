@@ -2,7 +2,7 @@
 
 # Grand Theft Auto VI x Half-Life 2
 
-[![Release](https://img.shields.io/badge/Release-v1.8.0-FFCC00?style=for-the-badge)](../../releases/latest)
+[![Release](https://img.shields.io/badge/Release-v2.0.0-FFCC00?style=for-the-badge)](../../releases/latest)
 [![Gameplay](https://img.shields.io/badge/Gameplay-YouTube-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/watch?v=wHIyXJqudLc)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=for-the-badge)](LICENSE)
 [![Boosty](https://img.shields.io/badge/Boosty-qbqbc-F15F2C?style=for-the-badge&logo=boosty&logoColor=white)](https://boosty.to/qbqbc)
@@ -11,7 +11,7 @@
 
 Gameplay: https://www.youtube.com/watch?v=wHIyXJqudLc
 
-[Download v1.8.0](../../releases/latest) | [Boosty](https://boosty.to/qbqbc)
+[Download v2.0.0](../../releases/latest) | [Boosty](https://boosty.to/qbqbc)
 
 </div>
 
@@ -40,7 +40,6 @@ Gameplay: https://www.youtube.com/watch?v=wHIyXJqudLc
 | `F3` | Toggle HL2 mode |
 | `F2` | Movement mode |
 | `N` | Noclip |
-| `G` | Super Gravity Gun |
 | `E` | Pick up / drop grenade |
 | `Space` | Bhop / air-strafe |
 | `1`-`6` / Wheel | Weapons |
@@ -48,13 +47,13 @@ Gameplay: https://www.youtube.com/watch?v=wHIyXJqudLc
 
 ## Requirements
 
-- Windows 10/11 x64, 16 GB RAM, D3D12 GPU
-- GTA VI (`1.0.2.1`) + VODKA (`v0.7.7`)
+- Windows 10/11 x64, 32 GB RAM recommended (16 GB works, world streaming hitches at high speeds), D3D12 GPU
+- GTA VI (`1.0.2.1`) + VODKA (`v0.8.1`)
 - Steam Half-Life 2 (AppID `220`)
 
 ## Install
 
-1. Download `GTA6-HL2-Mashup-v1.8.0.7z` from [Releases](../../releases/latest) and extract it.
+1. Download `GTA6-HL2-Mashup-v2.0.0.7z` from [Releases](../../releases/latest) and extract it.
 2. Run `Install.bat` and select your VODKA folder, Steam Half-Life 2 folder, and a destination for `hl2-gta6` (~2.3 GB).
 3. Run `Play-GTA6-HL2.bat`, launch GTA VI in VODKA, and press `F7`.
 

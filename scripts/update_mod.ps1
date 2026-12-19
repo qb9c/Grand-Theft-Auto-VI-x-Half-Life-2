@@ -1,7 +1,8 @@
 param(
     [switch]$QuietIfUpToDate,
     [switch]$CheckOnly,
-    [switch]$Force
+    [switch]$Force,
+    [switch]$AutoYes
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,6 +12,44 @@ $Repo = 'qb9c/Grand-Theft-Auto-VI-x-Half-Life-2'
 $Root = Split-Path -Parent $PSScriptRoot
 $VerFile = Join-Path $Root 'version.txt'
 $CfgPath = Join-Path $Root 'config.json'
+
+function Show-UpdatePrompt {
+    param(
+        [string]$CurrentVer,
+        [string]$NewVer
+    )
+    $selected = 0 # 0 = Yes, 1 = No
+    $options = @('Yes', 'No')
+
+    while ($true) {
+        Clear-Host
+        Write-Host ""
+        Write-Host "  =============================================" -ForegroundColor Yellow
+        Write-Host "    Update available: v$NewVer (current: v$CurrentVer)" -ForegroundColor Yellow
+        Write-Host "    Download and install update?" -ForegroundColor White
+        Write-Host "  =============================================" -ForegroundColor Yellow
+        Write-Host ""
+        for ($i = 0; $i -lt $options.Count; $i++) {
+            if ($i -eq $selected) {
+                Write-Host "    > [ $($options[$i]) ]" -ForegroundColor Black -BackgroundColor Yellow
+            } else {
+                Write-Host "      [ $($options[$i]) ]" -ForegroundColor Gray
+            }
+        }
+        Write-Host ""
+        Write-Host "  Use Up/Down arrows and press Enter" -ForegroundColor DarkGray
+
+        $key = [System.Console]::ReadKey($true)
+        switch ($key.Key) {
+            'UpArrow'   { $selected = ($selected + $options.Count - 1) % $options.Count }
+            'DownArrow' { $selected = ($selected + 1) % $options.Count }
+            'W'         { $selected = ($selected + $options.Count - 1) % $options.Count }
+            'S'         { $selected = ($selected + 1) % $options.Count }
+            'Enter'     { return ($selected -eq 0) }
+            'Escape'    { return $false }
+        }
+    }
+}
 
 $localStr = if (Test-Path $VerFile) { (Get-Content $VerFile -Raw).Trim() } else { '0.0.0' }
 $localStr = $localStr -replace '^v', ''
@@ -46,8 +85,18 @@ if (-not $Force -and $remoteVer -le $localVer) {
     exit 0
 }
 
-Write-Host "[UPDATE] New version available: v$remoteStr (installed: v$localStr)" -ForegroundColor Yellow
-if ($CheckOnly) { exit 0 }
+if ($CheckOnly) {
+    Write-Host "[UPDATE] New version available: v$remoteStr (installed: v$localStr)" -ForegroundColor Yellow
+    exit 0
+}
+
+if (-not $AutoYes) {
+    $wantUpdate = Show-UpdatePrompt -CurrentVer $localStr -NewVer $remoteStr
+    if (-not $wantUpdate) {
+        Write-Host "[*] Update skipped. Continuing launch..." -ForegroundColor Gray
+        exit 0
+    }
+}
 
 $asset = $rel.assets | Where-Object { $_.name -match '\.(7z|zip)$' } | Select-Object -First 1
 if (-not $asset) {
@@ -99,7 +148,6 @@ try {
             & $sevenZip x $dlPath "-o$extractDir" -y | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "7-Zip extraction failed with code $LASTEXITCODE" }
         } else {
-            # Windows 11 tar.exe (bsdtar/libarchive) supports .7z natively
             & tar.exe -xf $dlPath -C $extractDir 2>$null
             if ($LASTEXITCODE -ne 0) {
                 throw "Install 7-Zip (https://www.7-zip.org/) to auto-extract .7z updates, or download manually: $($rel.html_url)"
@@ -107,7 +155,6 @@ try {
         }
     }
 
-    # Unwrap single top-level folder if archive contains one (e.g. GTA6-HL2-Mashup-v1.8.0/)
     $subDirs = Get-ChildItem -Path $extractDir -Directory
     $srcRoot = if ($subDirs.Count -eq 1 -and (Test-Path (Join-Path $subDirs[0].FullName 'bin'))) {
         $subDirs[0].FullName
@@ -115,7 +162,6 @@ try {
         $extractDir
     }
 
-    # Copy updated files without touching user's config.json
     foreach ($item in (Get-ChildItem -Path $srcRoot)) {
         if ($item.Name -eq 'config.json') { continue }
         $dst = Join-Path $Root $item.Name
@@ -128,7 +174,6 @@ try {
 
     Set-Content -Path $VerFile -Value $remoteStr -Encoding ASCII
 
-    # Sync updated plugin & HL2 config into user's configured VODKA / stage folders
     if (Test-Path $CfgPath) {
         $cfg = Get-Content $CfgPath -Raw | ConvertFrom-Json
         $asiSrc = Join-Path $Root 'bin\gta6-hl2-mashup.asi'
