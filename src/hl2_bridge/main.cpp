@@ -423,15 +423,17 @@ float4 PSMain(VSOut i) : SV_TARGET {
     float3 flashAdd = float3(muzzle_r, muzzle_g, muzzle_b) * (muzzle_str * 0.24);
     wCol = wCol * worldLight + wCol * flashAdd;
 
-    bool isHudGlyph   = inHudRegion && (maxRG > 0.08) && (c0.r >= c0.g * 0.75);
+    bool isWarmHud    = (c0.r > c0.g * 1.13) && (c0.r > 0.08);
+    bool isHudGlyph   = (inCrosshair && isWarmHud) || ((inTopMenu || inBottomHud) && (maxRG > 0.08) && (c0.r >= c0.g * 0.90));
     bool isCyanSprite = (is_super_grav > 0.5 && c0.g > c0.r * 1.10 && c0.g > 0.10);
 
     // Real HL2 muzzle flashes & Orange Gravity Gun prong arcs are warm orange/gold (R > G AND G > 0.055) or hot core!
-    // Pure-red HL2 full-screen damage tint (R > 0.05, G ~= 0) & neutral grey smoke are excluded cleanly!
-    float rgRatio     = (c0.g > 0.002) ? (c0.r / c0.g) : 2.0;
-    bool  isHotCore   = (min(c0.r, c0.g) > 0.54);
-    bool  isWarmFlash = (c0.r > 0.16 && c0.g > 0.055 && rgRatio > 1.16) || isHotCore;
-    bool  isGravArc   = (is_gravgun > 0.5) && ((c0.r > 0.10 && c0.g > 0.045 && rgRatio > 1.10) || isHotCore);
+    // Exclude dead-center wall bullet impact sparks/smoke (at 0.5, 0.5) & pure-red full-screen damage tint!
+    bool  inWallCenter = (abs(uv.x - 0.5) < 0.036 && abs(uv.y - 0.5) < 0.036);
+    float rgRatio      = (c0.g > 0.002) ? (c0.r / c0.g) : 2.0;
+    bool  isHotCore    = (min(c0.r, c0.g) > 0.62) && !inWallCenter;
+    bool  isWarmFlash  = !inWallCenter && ((c0.r > 0.20 && c0.g > 0.065 && rgRatio > 1.22) || isHotCore);
+    bool  isGravArc    = (is_gravgun > 0.5) && ((c0.r > 0.10 && c0.g > 0.045 && rgRatio > 1.10) || (min(c0.r, c0.g) > 0.54));
     bool  isWarmSprite = (isWarmFlash || isGravArc);
 
     float3 pmWeapon = saturate(wCol) * opA;
@@ -577,6 +579,7 @@ struct BridgeState {
     struct ScheduledCmd {
         std::chrono::steady_clock::time_point due;
         std::string commands;
+        bool is_grav = false;
     };
     std::vector<ScheduledCmd> scheduled;
     std::mutex cmd_mutex;
@@ -647,12 +650,21 @@ static void heal_cmd_queue_if_stalled(BridgeState& st) {
     }
 }
 
-static void schedule_hl2_cmd(BridgeState& st, int delay_ms, const std::string& body) {
+static void schedule_hl2_cmd(BridgeState& st, int delay_ms, const std::string& body, bool is_grav = false) {
     std::lock_guard<std::mutex> lk(st.cmd_mutex);
     st.scheduled.push_back({
         std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms),
-        body
+        body,
+        is_grav
     });
+}
+
+static void cancel_scheduled_grav_cmds(BridgeState& st) {
+    std::lock_guard<std::mutex> lk(st.cmd_mutex);
+    st.scheduled.erase(
+        std::remove_if(st.scheduled.begin(), st.scheduled.end(),
+                       [](const BridgeState::ScheduledCmd& c) { return c.is_grav; }),
+        st.scheduled.end());
 }
 
 static HWND find_window_for_pid(DWORD pid) {
@@ -730,23 +742,25 @@ static void set_gpu_priority(HANDLE proc, int priority_class) {
     }
 }
 
-// Plays real HL2 RPG rocket loop (sound/weapons/rpg/rocket1.wav) read at runtime from the user's own VPK,
-// with smooth real-time distance attenuation via WinMM waveOut!
-class RpgAudioPlayer {
+// Plays real HL2 looping PCM WAVs read at runtime from the user's own local VPK (zero bundled assets!),
+// with smooth real-time volume scaling via WinMM waveOut!
+class VpkLoopAudio {
 public:
-    bool init(const fs::path& hl2_dir) {
+    bool init(const fs::path& hl2_dir, const char* vpk_path, const char* vpk_name, float max_gain = 0.75f) {
+        max_gain_ = max_gain;
         std::vector<uint8_t> wav;
         // 1. Loose file fallback if extracted
-        fs::path loose = hl2_dir / L"hl2" / L"sound" / L"weapons" / L"rpg" / L"rocket1.wav";
+        fs::path loose = hl2_dir / L"hl2" / vpk_path / (std::string(vpk_name) + ".wav");
         if (read_whole_file(loose, wav) && parse_wav(wav)) {
             loaded_ = true;
             return true;
         }
         // 2. Read directly from local Steam HL2 VPK archive (zero bundled assets!)
-        if (extract_from_vpk(hl2_dir / L"hl2", "hl2_sound_misc", "wav", "sound/weapons/rpg", "rocket1", wav) &&
+        if (extract_from_vpk(hl2_dir / L"hl2", "hl2_sound_misc", "wav", vpk_path, vpk_name, wav) &&
             parse_wav(wav)) {
             loaded_ = true;
-            std::printf("[hl2-bridge] Loaded RPG rocket loop from local HL2 VPK (%zu bytes PCM)\n", pcm_.size());
+            std::printf("[hl2-bridge] Loaded %s/%s.wav from local HL2 VPK (%zu bytes PCM)\n",
+                        vpk_path, vpk_name, pcm_.size());
             return true;
         }
         return false;
@@ -760,7 +774,7 @@ public:
                 if (!start_loop()) return;
             }
             // Scale smoothly and pack stereo 16-bit volume for waveOutSetVolume
-            uint32_t v16 = static_cast<uint32_t>(std::clamp(clamped * 0.72f, 0.0f, 1.0f) * 65535.0f);
+            uint32_t v16 = static_cast<uint32_t>(std::clamp(clamped * max_gain_, 0.0f, 1.0f) * 65535.0f);
             if (std::abs(static_cast<int>(v16) - static_cast<int>(last_v16_)) >= 128) {
                 last_v16_ = v16;
                 waveOutSetVolume(hwo_, v16 | (v16 << 16));
@@ -781,7 +795,7 @@ public:
         }
     }
 
-    ~RpgAudioPlayer() { stop(); }
+    ~VpkLoopAudio() { stop(); }
 
 private:
     static bool read_whole_file(const fs::path& p, std::vector<uint8_t>& out) {
@@ -917,6 +931,7 @@ private:
 
     bool loaded_ = false;
     bool playing_ = false;
+    float max_gain_ = 0.75f;
     uint32_t last_v16_ = 0xFFFFFFFFu;
     WAVEFORMATEX wfx_{};
     std::vector<uint8_t> pcm_;
@@ -1048,7 +1063,8 @@ static bool launch_hl2(BridgeState& st) {
         "impulse 101\n"
         "use weapon_physcannon\n"
         "setang 0 0 0\n"
-        "echo G6HL2_READY");
+        "echo G6HL2_READY\n"
+        "con_logfile \"\"");
 
     // Trim once after initial precache so unused init pages leave RAM immediately
     EmptyWorkingSet(st.hl2_proc);
@@ -1094,6 +1110,7 @@ public:
 
         ComPtr<IDXGIDevice> dxgi_dev;
         if (FAILED(device_.As(&dxgi_dev))) return false;
+        dxgi_dev->SetGPUThreadPriority(5);
 
         ComPtr<IDXGIAdapter> adapter;
         dxgi_dev->GetAdapter(&adapter);
@@ -1369,13 +1386,14 @@ static void process_host_commands(BridgeState& st) {
         switch (e.type) {
         case G6HL2_CMD_SELECT_WEAPON:
             if (e.arg0 >= 0 && e.arg0 < G6HL2_WEP_COUNT) {
+                cancel_scheduled_grav_cmds(st);
                 st.current_weapon = e.arg0;
                 // Guarantee HEV suit + all 11 weapons ONCE on first select (never resets HP afterwards!)
                 if (!st.granted_weapons_once) {
                     st.granted_weapons_once = true;
                     batch += "sv_cheats 1\ngive item_suit\nimpulse 101\nr_drawviewmodel 1\n";
                 }
-                batch += std::string("r_drawviewmodel 1\nuse ") + kWeaponClasses[e.arg0] + "\n";
+                batch += std::string("-attack2\nent_fire prop_physics Kill\nr_drawviewmodel 1\nuse ") + kWeaponClasses[e.arg0] + "\n";
             }
             break;
         case G6HL2_CMD_VIEWMODEL_FOV: {
@@ -1428,11 +1446,13 @@ static void process_host_commands(BridgeState& st) {
             schedule_hl2_cmd(st, 90, "-reload");
             break;
         case G6HL2_CMD_GRAVGUN_HOLD:
+            cancel_scheduled_grav_cmds(st);
             if (e.arg0) {
-                // Keep claws firmly open with original HL2 prong arcs: give ForceSpawn time to settle before +attack2 grab
-                batch += "setang 0 0 0\nent_fire g6_hold_prop Kill\nent_fire g6_hold_tmpl ForceSpawn\n";
-                schedule_hl2_cmd(st, 55, "ent_fire g6_hold_prop EnableMotion\n+attack2");
-                schedule_hl2_cmd(st, 185, "-attack2");
+                // Keep +attack2 continuously held for the entire hold duration so BOTH Orange & Blue Gravity Gun
+                // snap claws WIDE OPEN with original HL2 prong arcs 100% reliably (even right after punt or weapon switch!)
+                batch += "-attack2\nsetang 0 0 0\nent_fire prop_physics Kill\n";
+                schedule_hl2_cmd(st, 35, "ent_fire g6_hold_tmpl ForceSpawn", true);
+                schedule_hl2_cmd(st, 80, "ent_fire prop_physics EnableMotion\n+attack2", true);
                 if (e.arg1 == 2) {
                     batch += "playvol physics/metal/metal_box_strain1.wav 1.0\nplayvol weapons/physcannon/physcannon_tooheavy.wav 0.85\n";
                 } else if (e.arg1 == 1) {
@@ -1441,20 +1461,22 @@ static void process_host_commands(BridgeState& st) {
                     batch += "playvol weapons/physcannon/physcannon_pickup.wav 0.95\n";
                 }
             } else {
-                batch += "+attack2\nplayvol weapons/physcannon/physcannon_drop.wav 0.95\n";
-                schedule_hl2_cmd(st, 60, "-attack2\nent_fire g6_hold_prop Kill");
+                // Killing prop_physics while releasing -attack2 cleanly drops the invisible prop & closes claws immediately!
+                batch += "-attack2\nent_fire prop_physics Kill\nplayvol weapons/physcannon/physcannon_drop.wav 0.95\n";
             }
             break;
         case G6HL2_CMD_GRAVGUN_PUNT:
-            // Clean punt without spawning a giant flash prop right in front of the camera (NEVER floods screen yellow or stalls!)
-            batch += "ent_fire g6_hold_prop Kill\n+attack\nwait 4\n-attack\nplayvol weapons/physcannon/superphys_launch1.wav 0.85\n";
+            cancel_scheduled_grav_cmds(st);
+            batch += "-attack2\nent_fire prop_physics Kill\n+attack\nplayvol weapons/physcannon/superphys_launch1.wav 0.85\n";
+            schedule_hl2_cmd(st, 70, "-attack", true);
             if (e.arg1 >= 1) {
                 batch += "playvol physics/metal/metal_sheet_impact_hard6.wav 0.80\n";
             }
             break;
         case G6HL2_CMD_GRAVGUN_DRYFIRE:
+            cancel_scheduled_grav_cmds(st);
             // Never press +attack2 on empty grab or invalid punt -> claws never falsely open!
-            batch += "ent_fire g6_hold_prop Kill\n";
+            batch += "-attack2\nent_fire prop_physics Kill\n";
             if (e.arg1 >= 2) {
                 batch += "playvol weapons/physcannon/physcannon_tooheavy.wav 0.90\n";
             } else {
@@ -1463,16 +1485,19 @@ static void process_host_commands(BridgeState& st) {
             break;
         case G6HL2_CMD_HL2_SLOT:
             if (e.arg0 >= 1 && e.arg0 <= 6) {
-                batch += "ent_fire g6_hold_prop Kill\nslot" + std::to_string(e.arg0) + "\n";
+                cancel_scheduled_grav_cmds(st);
+                batch += "-attack2\nent_fire prop_physics Kill\nslot" + std::to_string(e.arg0) + "\n";
             }
             break;
         case G6HL2_CMD_HL2_WHEEL:
-            batch += std::string("ent_fire g6_hold_prop Kill\n") + ((e.arg0 > 0) ? "invprev\n" : "invnext\n");
+            cancel_scheduled_grav_cmds(st);
+            batch += std::string("-attack2\nent_fire prop_physics Kill\n") + ((e.arg0 > 0) ? "invprev\n" : "invnext\n");
             break;
         case G6HL2_CMD_HL2_CONFIRM_WEAPON:
             if (e.arg0 >= 0 && e.arg0 < G6HL2_WEP_COUNT) {
+                cancel_scheduled_grav_cmds(st);
                 st.current_weapon = e.arg0;
-                batch += std::string("ent_fire g6_hold_prop Kill\nr_drawviewmodel 1\nuse ") + kWeaponClasses[e.arg0] + "\ncancelselect\n";
+                batch += std::string("-attack2\nent_fire prop_physics Kill\nr_drawviewmodel 1\nuse ") + kWeaponClasses[e.arg0] + "\ncancelselect\n";
             }
             break;
         case G6HL2_CMD_SET_VIEWMODEL_VIS:
@@ -1488,11 +1513,12 @@ static void process_host_commands(BridgeState& st) {
             break;
         }
         case G6HL2_CMD_SET_SUPER_GRAVGUN:
+            cancel_scheduled_grav_cmds(st);
             st.current_weapon = G6HL2_WEP_PHYSCANNON;
             if (e.arg0) {
-                batch += "ent_fire g6_hold_prop Kill\nphyscannon_mega_enabled 1\nuse weapon_physcannon\ncancelselect\nplay weapons/physcannon/physcannon_charge.wav\n";
+                batch += "-attack2\nent_fire prop_physics Kill\nphyscannon_mega_enabled 1\nuse weapon_physcannon\ncancelselect\nplay weapons/physcannon/physcannon_charge.wav\n";
             } else {
-                batch += "ent_fire g6_hold_prop Kill\nphyscannon_mega_enabled 0\nuse weapon_physcannon\ncancelselect\nplay weapons/physcannon/physcannon_claws_close.wav\n";
+                batch += "-attack2\nent_fire prop_physics Kill\nphyscannon_mega_enabled 0\nuse weapon_physcannon\ncancelselect\nplay weapons/physcannon/physcannon_claws_close.wav\n";
             }
             break;
         case G6HL2_CMD_PLAY_HL2_SFX: {
@@ -1528,7 +1554,11 @@ static void process_host_commands(BridgeState& st) {
                     ? "physics/glass/glass_sheet_step4.wav"
                     : (std::string("player/footsteps/") + surf + "4.wav");
                 break;
-            case G6HL2_SFX_FALL_PAIN:    wav = "player/pl_fallpain1.wav"; break;
+            case G6HL2_SFX_FALL_PAIN: {
+                static int fp_var = 0;
+                wav = ((++fp_var) & 1) ? "player/pl_fallpain1.wav" : "player/pl_fallpain3.wav";
+                break;
+            }
             case G6HL2_SFX_SUIT_SPRINT:  wav = "player/suit_sprint.wav"; break;
             case G6HL2_SFX_CROWBAR_HIT: {
                 static int cb_var = 0;
@@ -1778,8 +1808,12 @@ int wmain(int argc, wchar_t** argv) {
 
     OverlayRenderer renderer;
     if (!renderer.init(st.hl2_hwnd)) return 3;
-    RpgAudioPlayer rpg_audio;
-    rpg_audio.init(st.hl2_dir);
+    VpkLoopAudio rpg_audio;
+    VpkLoopAudio leech_bite_audio;
+    VpkLoopAudio leech_churn_audio;
+    rpg_audio.init(st.hl2_dir, "sound/weapons/rpg", "rocket1", 0.72f);
+    leech_bite_audio.init(st.hl2_dir, "sound/ambient/creatures", "leech_bites_loop1", 0.85f);
+    leech_churn_audio.init(st.hl2_dir, "sound/ambient/creatures", "leech_water_churn_loop2", 0.70f);
     // Trim bridge's own working set immediately after D3D11/WGC init to free RAM for GTA VI!
     EmptyWorkingSet(GetCurrentProcess());
 
@@ -1953,9 +1987,11 @@ int wmain(int argc, wchar_t** argv) {
 
         bool got_cap = renderer.render_frame(cb);
 
-        // Update live distance-attenuated HL2 RPG rocket engine loop (instant silence when paused/alt-tabbed/exploded)
-        float live_rpg_vol = (show_overlay && host_age_ms < 500.0) ? st.shm->rpg_rocket_vol : 0.0f;
-        rpg_audio.update(live_rpg_vol);
+        // Update live distance-attenuated HL2 RPG rocket & deep-water leech audio loops!
+        const bool audio_live = (show_overlay && host_age_ms < 500.0);
+        rpg_audio.update(audio_live ? st.shm->rpg_rocket_vol : 0.0f);
+        leech_bite_audio.update(audio_live ? st.shm->leech_bite_vol : 0.0f);
+        leech_churn_audio.update(audio_live ? st.shm->leech_churn_vol : 0.0f);
 
         fps_frames++;
         double fps_dt = std::chrono::duration<double>(now - last_fps_tp).count();
@@ -1975,6 +2011,8 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     rpg_audio.stop();
+    leech_bite_audio.stop();
+    leech_churn_audio.stop();
     if (vodka_proc) CloseHandle(vodka_proc);
 
     std::printf("[hl2-bridge] Shutting down...\n");

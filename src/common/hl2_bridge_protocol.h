@@ -195,7 +195,9 @@ typedef struct g6hl2_control_shm {
     uint32_t overlay_proj_count;
     g6hl2_overlay_proj_t overlay_projs[G6HL2_MAX_OVERLAY_PROJS];
     float    rpg_rocket_vol;           // live [0..1] distance-attenuated RPG rocket engine volume
-    uint32_t reserved[3];
+    float    leech_bite_vol;           // live [0..1] HL2 leech biting loop volume (deep water >= 5m)
+    float    leech_churn_vol;          // live [0..1] HL2 leech water churn loop volume
+    uint32_t reserved[1];
 } g6hl2_control_shm_t;
 
 #ifdef __cplusplus
