@@ -51,6 +51,7 @@ typedef enum g6hl2_cmd_type {
     G6HL2_CMD_VIEWMODEL_FOV      = 16, // arg0 = fov (40..100) from HL2 console
     G6HL2_CMD_IMPULSE_101        = 17, // re-grant suit/weapons via HL2 console
     G6HL2_CMD_SET_VIEWMODEL_VIS  = 18, // arg0 = 1 (show weapon) / 0 (holster during E-carry!)
+    G6HL2_CMD_REFILL_WEP_AMMO    = 19, // arg0 = g6hl2_weapon_id_t (reserve top-up for sv_infinity_ammo 1)
     G6HL2_CMD_SHUTDOWN           = 99
 } g6hl2_cmd_type_t;
 

@@ -56,11 +56,11 @@ static constexpr WeaponSpec kWeapons[G6HL2_WEP_COUNT] = {
     { G6HL2_WEP_PHYSCANNON, 0, 1, "GRAVITY GUN",  "GRAV GUN",  "ENERGY", 0.35f, 0.25f, 0.00f, false },
     { G6HL2_WEP_PISTOL,     1, 0, "9MM PISTOL",   "9MM",       "18/150", 0.14f, 0.25f, 1.45f, false },
     { G6HL2_WEP_357,        1, 1, ".357 MAGNUM",  ".357 MAG",  "6/12",   0.65f, 0.40f, 3.45f, false },
-    { G6HL2_WEP_SMG1,       2, 0, "SMG",          "SMG1",      "45/225", 0.08f, 0.90f, 1.55f, true  },
-    { G6HL2_WEP_AR2,        2, 1, "PULSE RIFLE",  "AR2",       "30/60",  0.10f, 1.40f, 1.45f, true  },
+    { G6HL2_WEP_SMG1,       2, 0, "SMG",          "SMG1",      "45/225", 0.08f, 1.10f, 1.55f, true  },
+    { G6HL2_WEP_AR2,        2, 1, "PULSE RIFLE",  "AR2",       "30/60",  0.10f, 1.60f, 1.45f, true  },
     { G6HL2_WEP_SHOTGUN,    3, 0, "SHOTGUN",      "SHOTGUN",   "6/30",   0.62f, 0.95f, 1.95f, false },
     { G6HL2_WEP_CROSSBOW,   3, 1, "CROSSBOW",     "CROSSBOW",  "1/10",   1.15f, 0.25f, 1.85f, false },
-    { G6HL2_WEP_FRAG,       4, 0, "FRAG GRENADE", "GRENADE",   "5",      1.10f, 1.10f, 0.00f, false },
+    { G6HL2_WEP_FRAG,       4, 0, "FRAG GRENADE", "GRENADE",   "5",      1.35f, 1.35f, 0.00f, false },
     { G6HL2_WEP_RPG,        4, 1, "RPG LAUNCHER", "RPG",       "3",      1.45f, 0.25f, 0.00f, false },
     { G6HL2_WEP_BUGBAIT,    5, 0, "BUGBAIT",      "BUGBAIT",   "PHEROPOD", 0.85f, 0.60f, 0.00f, false },
 };
@@ -199,6 +199,15 @@ struct HudSnapshot {
     int frag_trail_count;
     FragTrailMarker frag_trails[4];
 
+    struct RpgSmokeMarker {
+        int   pts;
+        float x[8];
+        float y[8];
+        float dist[8];
+    };
+    int rpg_smoke_count;
+    RpgSmokeMarker rpg_smokes[4];
+
     // HL2 deep-water leech swarm & HL2 ~ Developer Console HUD state
     float leech_swarm;      // 0..1 intensity
     float leech_bite_flash; // 0..1 crimson bite flash
@@ -261,7 +270,15 @@ std::vector<std::string> g_con_lines;
 std::vector<std::string> g_con_history;
 int                      g_con_hist_idx      = -1;
 std::vector<std::string> g_con_pending_cmds;
+struct KeyBind {
+    int         vk = 0;
+    std::string key_name;
+    std::string command;
+    bool        prev_down = false;
+};
+std::vector<KeyBind>     g_key_binds;
 bool                     g_sv_cheats         = false;
+bool                     g_sv_infinity_ammo  = false; // Default OFF: when 1, reserve/alt/throwables never deplete (reloads stay!)
 bool                     g_console_god       = false;
 bool                     g_console_buddha    = false;
 float                    g_host_timescale    = 1.0f;
@@ -278,6 +295,7 @@ float  g_leech_bite_flash   = 0.0f;
 float  g_cached_water_depth = 0.0f;
 int    g_water_depth_tick   = 0;
 float  g_hp_damage_flash    = 0.0f;
+float  g_suppress_postfx_t  = 0.0f;
 float  g_ammo_flash         = 0.0f;
 int    g_clip_ammo[G6HL2_WEP_COUNT]    = { 0, 0, 18,  6,  45, 30,  6,  1, 5, 3, 0 };
 int    g_clip_max[G6HL2_WEP_COUNT]     = { 0, 0, 18,  6,  45, 30,  6,  1, 5, 3, 0 };
@@ -1278,6 +1296,7 @@ static void restore_player_ped(vise::game::NativeInvoker inv, vise::game::Ped& p
         ped.set_has_gravity(true);
         ped.set_entity_collision(true, true);
         ped.set_can_ragdoll(true);
+        (void)inv.invoke_void(vise::natives::ENTITY::SET_ENTITY_PROOFS, ped.handle(), uint32_t{0u}, false);
         (void)inv.invoke_void(vise::natives::AUDIO::DISABLE_PED_PAIN_AUDIO, ped.handle(), false);
         (void)inv.invoke_void(vise::natives::WEAPON::HIDE_PED_WEAPON_FOR_SCRIPTED_CUTSCENE, ped.handle(), false);
     }
@@ -1317,11 +1336,13 @@ static void force_ped_ragdoll_for_gravgun(
 
 static void enable_gravgun_vehicle_deformation(vise::game::NativeInvoker inv, vise::NativeHandle veh) {
     if (!veh.valid()) return;
-    // Balanced Gravity Gun destruction: enhanced real-time RAGE body crumple + bendable/breakable wheels (not over-the-top!)
+    // Strong real-time RAGE body crumpling (Orange 6.50x, Blue 4.20x) + bendable/breakable wheels + fire-proof so
+    // slamming cars into poles/walls crumples them nicely WITHOUT catching fire or exploding!
     (void)inv.invoke_void(vise::natives::VEHICLE::_SET_VEHICLE_DEFORMATION_DISABLED, veh, false);
-    (void)inv.invoke_void(vise::natives::VEHICLE::_SET_VEHICLE_DEFORMATION_SCALE, veh, g_super_gravgun ? 2.45f : 1.85f);
+    (void)inv.invoke_void(vise::natives::VEHICLE::_SET_VEHICLE_DEFORMATION_SCALE, veh, g_super_gravgun ? 4.20f : 6.50f);
     (void)inv.invoke_void(vise::natives::VEHICLE::SET_VEHICLE_CAN_DEFORM_WHEELS, veh, true);
     (void)inv.invoke_void(vise::natives::VEHICLE::SET_VEHICLE_WHEELS_CAN_BREAK, veh, true);
+    (void)inv.invoke_void(vise::natives::ENTITY::SET_ENTITY_PROOFS, veh, uint32_t{0x02u}, true);
 }
 
 static void apply_gravgun_vehicle_hit_damage(
@@ -1336,8 +1357,11 @@ static void apply_gravgun_vehicle_hit_damage(
     vise::game::Vehicle veh(inv, veh_h);
     if (!veh.exists()) return;
     enable_gravgun_vehicle_deformation(inv, veh_h);
+    const bool orange = !g_super_gravgun;
+    vise::game::Entity ent(inv, veh_h);
+    vise::Vec3 pre_vel = ent.get_velocity();
 
-    // 1. Smash 1-2 windows near the impact point for crisp visual feedback
+    // 1. Smash nearby windows for crisp visual feedback
     vise::Vec3 vc = veh.coords();
     vise::Vec3 vfwd = vise::game::rot_rad_to_forward(veh.rotation_rad());
     vise::Vec3 vright = vec_norm({vfwd.y, -vfwd.x, 0.0f});
@@ -1347,38 +1371,58 @@ static void apply_gravgun_vehicle_hit_damage(
 
     int32_t w0 = (lf > 0.55f) ? 4 : ((lf < -0.65f) ? 5 : ((lr < 0.0f) ? 0 : 1));
     int32_t w1 = (w0 == 4) ? 0 : ((w0 == 5) ? 2 : (w0 + 2));
+    int max_smash = orange ? 4 : 3;
     int smashed = 0;
-    for (int32_t wi : {w0, w1, 6, 7}) {
-        if (smashed >= 2) break;
+    for (int32_t wi : {w0, w1, 6, 7, 0, 1, 2, 3}) {
+        if (smashed >= max_smash) break;
         if (inv.call<bool>(vise::natives::VEHICLE::IS_VEHICLE_WINDOW_INTACT, veh_h, wi)) {
             (void)inv.invoke_void(vise::natives::VEHICLE::SMASH_VEHICLE_WINDOW, veh_h, wi);
             smashed++;
         }
     }
 
-    // 2. Moderate body wear (visibly dented & scuffed without insta-exploding a healthy car)
-    float dmg_norm = std::clamp((impact_spd - 5.0f) * 0.015f, 0.12f, g_super_gravgun ? 0.30f : 0.22f);
+    // 2. Keep engine & petrol tank safe so Gravity Gun throws NEVER cause cars to explode or catch fire,
+    //    while allowing visible cosmetic body wear & deep RAGE collision crumpling!
+    if (veh.engine_health() < 0.60f) veh.set_engine_health(0.60f);
+    if (veh.petrol_tank_health() < 0.80f) veh.set_petrol_tank_health(0.80f);
+    float dmg_norm = orange
+        ? std::clamp((impact_spd - 3.0f) * 0.018f, 0.14f, 0.28f)
+        : std::clamp((impact_spd - 4.0f) * 0.014f, 0.10f, 0.20f);
     float bod = veh.body_health();
-    if (bod > 0.20f) {
-        veh.set_body_health(std::max(0.20f, bod - dmg_norm));
+    if (bod > 0.30f) {
+        veh.set_body_health(std::max(0.30f, bod - dmg_norm));
     }
 
-    // 3. On hard Gravity Gun slams (>= 10.5 m/s or Blue Super), pop 1 hood/door + burst 1 tyre naturally!
-    if (allow_detach_part && (impact_spd >= 10.5f || g_super_gravgun)) {
+    // 3. On hard slams (>= 7.5 m/s), pop a hood/trunk/door + burst a tyre naturally
+    if (allow_detach_part && (impact_spd >= (orange ? 6.5f : 8.0f))) {
         static uint32_t s_part_seq = 0;
         uint32_t seq = ++s_part_seq;
-        // Prefer hood (4) on front hit, trunk (5) on rear hit, side doors (0..3) on side hit
         int32_t door_idx = (lf > 0.50f) ? 4 : ((lf < -0.55f) ? 5 : static_cast<int32_t>((lr < 0.0f ? 0 : 1) + ((seq & 1u) ? 2 : 0)));
         (void)inv.invoke_void(vise::natives::VEHICLE::SET_VEHICLE_DOOR_BROKEN, veh_h, door_idx, false);
         int32_t tyre_idx = static_cast<int32_t>(seq % 4u);
         (void)inv.invoke_void(vise::natives::VEHICLE::SET_VEHICLE_TYRE_BURST, veh_h, tyre_idx, false, 1000.0f);
     }
 
-    // 4. Localized kinetic crush impulse right at impact face -> bends bumper/fender/hood cleanly!
-    float crush = std::clamp(0.28f + (impact_spd * 0.022f), 0.36f, g_super_gravgun ? 0.72f : 0.56f);
-    vise::game::Fire(inv).add_owned_explosion(
+    // 4. Non-explosive kinetic shockwave (DirAir ONLY — NEVER Grenade, ZERO car explosions!)
+    //    Combined with 6.5x RAGE deformation scale on pole/wall impacts, cars fold cleanly without blowing up!
+    float crush = orange
+        ? std::clamp(0.55f + (impact_spd * 0.028f), 0.68f, 1.05f)
+        : std::clamp(0.38f + (impact_spd * 0.022f), 0.46f, 0.72f);
+    vise::game::Fire fire(inv);
+    fire.add_owned_explosion(
         player_ped, hit_pos, vise::game::ExplosionTag::DirAir,
-        crush, true, true, crush * 0.22f);
+        crush, true, true, crush * 0.18f);
+    fire.add_owned_explosion(
+        player_ped, {hit_pos.x, hit_pos.y, hit_pos.z + 0.24f}, vise::game::ExplosionTag::DirAir,
+        crush * 0.68f, false, true, 0.0f);
+
+    // Keep post-hit velocity bounded so impacts stay natural
+    vise::Vec3 post_vel = ent.get_velocity();
+    float max_v = std::max(vec_len(pre_vel) + 3.5f, 34.0f);
+    float pv_len = vec_len(post_vel);
+    if (pv_len > max_v && pv_len > 1e-4f) {
+        ent.set_velocity(vec_scale(post_vel, max_v / pv_len));
+    }
 }
 
 static void release_gravgun_entity(vise::game::NativeInvoker inv, vise::NativeHandle player_ped, bool punt, vise::Vec3 punt_dir) {
@@ -1411,7 +1455,7 @@ static void release_gravgun_entity(vise::game::NativeInvoker inv, vise::NativeHa
                 vise::Vec3 torque_pt = vec_add(cur, vec_add(vec_scale(side, 1.55f), {0.0f, 0.0f, -0.55f}));
                 vise::game::Fire(inv).add_owned_explosion(
                     player_ped, torque_pt, vise::game::ExplosionTag::DirAir,
-                    g_super_gravgun ? 0.45f : 0.28f, true, true, 0.12f);
+                    g_super_gravgun ? 0.45f : 0.58f, true, true, 0.12f);
                 if (wcls < 2) add_thrown_spin(inv, g_held_entity, true);
             } else if (!g_held_is_ped && wcls < 2) {
                 vise::Vec3 torque_pt = vec_add(cur, vec_add(vec_scale(side, 0.45f), {0.0f, 0.0f, -0.25f}));
@@ -1445,7 +1489,7 @@ static void disable_crossbow_zoom(vise::game::Camera& cam) {
     }
 }
 
-static void confirm_pending_weapon(vise::game::NativeInvoker inv, vise::NativeHandle player_ped, vise::game::Camera& cam) {
+static void confirm_pending_weapon(vise::game::NativeInvoker inv, vise::NativeHandle player_ped, vise::game::Camera& cam, int confirm_flags = 0) {
     g_menu_open = false;
     g_menu_timeout = 0.0f;
     int idx = (g_pending_weapon % G6HL2_WEP_COUNT + G6HL2_WEP_COUNT) % G6HL2_WEP_COUNT;
@@ -1464,7 +1508,7 @@ static void confirm_pending_weapon(vise::game::NativeInvoker inv, vise::NativeHa
     }
     g_current_weapon = idx;
     g_sent_initial_weapon = true;
-    push_bridge_cmd(G6HL2_CMD_HL2_CONFIRM_WEAPON, idx, 0);
+    push_bridge_cmd(G6HL2_CMD_HL2_CONFIRM_WEAPON, idx, confirm_flags);
 }
 
 static void open_hl2_bucket_menu(int bucket) {
@@ -1845,7 +1889,7 @@ static void fire_hitscan_pellet(
 static void start_weapon_reload(int wep, bool send_hl2_reload) {
     if (wep < 0 || wep >= G6HL2_WEP_COUNT) return;
     if (g_clip_max[wep] <= 0 || kWeapons[wep].reload_time <= 0.0f) return;
-    if (g_clip_ammo[wep] >= g_clip_max[wep] || g_reserve_ammo[wep] <= 0) return;
+    if (g_clip_ammo[wep] >= g_clip_max[wep] || (!g_sv_infinity_ammo && g_reserve_ammo[wep] <= 0)) return;
     if (g_reload_timer > 0.0f) return;
     if (g_auto_fire_held) {
         push_bridge_cmd(G6HL2_CMD_PRIMARY_FIRE, 0, 0);
@@ -1861,12 +1905,21 @@ static void start_weapon_reload(int wep, bool send_hl2_reload) {
 static bool try_consume_primary_ammo(int wep, int count = 1) {
     if (wep < 0 || wep >= G6HL2_WEP_COUNT || g_clip_max[wep] <= 0) return true;
     if (g_reload_timer > 0.0f) return false;
+
+    // sv_infinity_ammo 1: throwables/single-pool weapons (Frag, RPG) never deplete; magazine guns still empty & reload!
+    if (g_sv_infinity_ammo && kWeapons[wep].reload_time <= 0.0f) {
+        g_clip_ammo[wep] = g_clip_max[wep];
+        g_ammo_flash = 1.0f;
+        push_bridge_cmd(G6HL2_CMD_REFILL_WEP_AMMO, wep, 0);
+        return true;
+    }
+
     if (g_clip_ammo[wep] <= 0) {
         if (g_auto_fire_held) {
             push_bridge_cmd(G6HL2_CMD_PRIMARY_FIRE, 0, 0);
             g_auto_fire_held = false;
         }
-        if (g_reserve_ammo[wep] > 0 && kWeapons[wep].reload_time > 0.0f) {
+        if ((g_reserve_ammo[wep] > 0 || g_sv_infinity_ammo) && kWeapons[wep].reload_time > 0.0f) {
             start_weapon_reload(wep, true);
         } else {
             // Out of ammo completely: play dryfire click, NEVER send +attack to hl2.exe (prevents HL2 auto-switching to .357!)
@@ -1874,8 +1927,9 @@ static bool try_consume_primary_ammo(int wep, int count = 1) {
                 push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_WEP_EMPTY, 0);
                 g_empty_sfx_cd = 0.35f;
             }
-            if (g_empty_autoswitch_t <= 0.0f) {
-                g_empty_autoswitch_t = 0.28f;
+            // Keep RPG in hand even at 0 rockets (authentic HL2); only auto-switch empty Frag/guns!
+            if (wep != G6HL2_WEP_RPG && g_empty_autoswitch_t <= 0.0f) {
+                g_empty_autoswitch_t = 0.25f;
             }
         }
         return false;
@@ -1885,7 +1939,7 @@ static bool try_consume_primary_ammo(int wep, int count = 1) {
     g_ammo_flash = 1.0f;
 
     if (g_clip_ammo[wep] == 0) {
-        if (g_reserve_ammo[wep] > 0 && kWeapons[wep].reload_time > 0.0f) {
+        if ((g_reserve_ammo[wep] > 0 || g_sv_infinity_ammo) && kWeapons[wep].reload_time > 0.0f) {
             // Enter authentic HL2 reload lockout immediately after this final round in the magazine!
             g_reload_timer = kWeapons[wep].reload_time;
             g_reload_wep   = wep;
@@ -1894,13 +1948,16 @@ static bool try_consume_primary_ammo(int wep, int count = 1) {
                 push_bridge_cmd(G6HL2_CMD_PRIMARY_FIRE, 0, 0);
                 g_auto_fire_held = false;
             }
-        } else if (g_reserve_ammo[wep] == 0) {
-            // Final grenade / rocket / bullet spent: sync-switch BOTH plugin & hl2.exe cleanly to Gravity Gun!
+        } else if (g_reserve_ammo[wep] == 0 && wep != G6HL2_WEP_RPG) {
+            // Final grenade / bullet spent: lock firing & sync-switch BOTH plugin & hl2.exe cleanly to Gravity Gun!
+            // (RPG stays in hand so you can laser-guide your last rocket and keep the launcher equipped!)
             if (g_auto_fire_held) {
                 push_bridge_cmd(G6HL2_CMD_PRIMARY_FIRE, 0, 0);
                 g_auto_fire_held = false;
             }
-            g_empty_autoswitch_t = (wep == G6HL2_WEP_FRAG) ? 0.72f : 0.40f;
+            g_pri_cd = std::max(g_pri_cd, 0.90f);
+            g_sec_cd = std::max(g_sec_cd, 0.90f);
+            g_empty_autoswitch_t = (wep == G6HL2_WEP_FRAG) ? 0.58f : 0.40f;
         }
     }
     return true;
@@ -1924,6 +1981,15 @@ static void handle_primary_fire(
     vise::Vec3 cam_up)
 {
     if (g_reload_timer > 0.0f) return;
+    // Authentic HL2 RPG rule: ONLY 1 guided rocket can be in flight at a time!
+    if (g_current_weapon == G6HL2_WEP_RPG) {
+        for (const auto& p : g_projectiles) {
+            if (p.kind == ProjKind::RpgRocket) {
+                g_pri_cd = 0.15f;
+                return;
+            }
+        }
+    }
     if (g_clip_max[g_current_weapon] > 0 && !try_consume_primary_ammo(g_current_weapon, 1)) {
         g_pri_cd = 0.18f;
         return;
@@ -2024,8 +2090,8 @@ static void handle_primary_fire(
                         ent.set_velocity(v);
                         if (wi.weight_cls < 2) add_thrown_spin(inv, hit->entity, true);
                     }
-                    // Immediate medium-strength Gravity Gun blast dent, shattered glass & panel damage at hit point!
-                    apply_gravgun_vehicle_hit_damage(inv, player_ped, hit->entity, hit->coords, launch_spd, g_super_gravgun);
+                    // Immediate strong Gravity Gun blast crumple, shattered glass & panel/tyre damage at hit point!
+                    apply_gravgun_vehicle_hit_damage(inv, player_ped, hit->entity, hit->coords, launch_spd, true);
                 } else {
                     damage_and_knock_entity(inv, player_ped, hit->entity, cam_pos, hit->coords, cam_fwd, 24, wi.punt_speed * 0.85f, true);
                 }
@@ -2235,11 +2301,12 @@ static void handle_secondary_fire(
     }
     case G6HL2_WEP_SMG1: {
         if (g_reload_timer > 0.0f) return;
-        if (g_alt_ammo[G6HL2_WEP_SMG1] <= 0) {
+        if (!g_sv_infinity_ammo && g_alt_ammo[G6HL2_WEP_SMG1] <= 0) {
             push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_WEP_EMPTY, 0);
             return;
         }
-        g_alt_ammo[G6HL2_WEP_SMG1]--;
+        if (!g_sv_infinity_ammo) g_alt_ammo[G6HL2_WEP_SMG1]--;
+        else push_bridge_cmd(G6HL2_CMD_REFILL_WEP_AMMO, G6HL2_WEP_SMG1, 1);
         g_ammo_flash = 1.0f;
         push_bridge_cmd(G6HL2_CMD_SECONDARY_FIRE, 1, 90);
         trigger_muzzle_light(1.0f, 0.65f, 0.20f, 0.90f);
@@ -2256,11 +2323,12 @@ static void handle_secondary_fire(
     }
     case G6HL2_WEP_AR2:
         if (g_reload_timer > 0.0f) return;
-        if (g_alt_ammo[G6HL2_WEP_AR2] <= 0) {
+        if (!g_sv_infinity_ammo && g_alt_ammo[G6HL2_WEP_AR2] <= 0) {
             push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_WEP_EMPTY, 0);
             return;
         }
-        g_alt_ammo[G6HL2_WEP_AR2]--;
+        if (!g_sv_infinity_ammo) g_alt_ammo[G6HL2_WEP_AR2]--;
+        else push_bridge_cmd(G6HL2_CMD_REFILL_WEP_AMMO, G6HL2_WEP_AR2, 1);
         g_ammo_flash = 1.0f;
         push_bridge_cmd(G6HL2_CMD_SECONDARY_FIRE, 1, 100);
         trigger_muzzle_light(1.0f, 0.92f, 0.65f, 1.0f);
@@ -2414,10 +2482,11 @@ static void detonate_car_killer_explosion(
             int self_dmg = std::max(5, static_cast<int>(std::round((20.0f * static_cast<float>(max_hp) / 100.0f) * boost_falloff)));
             int min_hp = g_console_buddha ? 1 : 0;
             int new_hp = std::max(min_hp, pre_hp - self_dmg);
-            p_ent.set_health(new_hp, player_ped, false, false);
+            p_ent.set_health(new_hp, {}, false, false);
+            vise::game::Graphics(inv).animpostfx_stop_all();
+            g_suppress_postfx_t = 0.75f;
             int hud_hp = std::clamp(static_cast<int>(std::round(static_cast<float>(new_hp) * 100.0f / static_cast<float>(max_hp))), 1, 100);
             g_last_synced_hp = hud_hp;
-            g_hp_damage_flash = 1.0f;
             push_bridge_cmd(G6HL2_CMD_SYNC_HEALTH, hud_hp, 0);
             push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_PAIN, 0);
             g_pain_sfx_cd = 0.50f;
@@ -2528,12 +2597,26 @@ static void step_projectiles(
             }
         } else if (p.kind == ProjKind::CrossbowBolt) {
             p.vel.z -= 3.5f * dt;
-        } else if (p.kind == ProjKind::RpgRocket && g_rpg_laser_on && has_laser_target) {
-            vise::Vec3 to_target = vec_sub(laser_target, p.pos);
-            if (vec_len(to_target) > 0.6f) {
-                vise::Vec3 desired = vec_scale(vec_norm(to_target), 32.0f);
-                float steer = std::clamp(dt * 7.5f, 0.0f, 1.0f);
-                p.vel = vec_scale(vec_norm(vec_add(vec_scale(p.vel, 1.0f - steer), vec_scale(desired, steer))), 32.0f);
+        } else if (p.kind == ProjKind::RpgRocket) {
+            if (g_rpg_laser_on && has_laser_target) {
+                vise::Vec3 to_target = vec_sub(laser_target, p.pos);
+                if (vec_len(to_target) > 0.6f) {
+                    vise::Vec3 desired = vec_scale(vec_norm(to_target), 32.0f);
+                    float steer = std::clamp(dt * 7.5f, 0.0f, 1.0f);
+                    p.vel = vec_scale(vec_norm(vec_add(vec_scale(p.vel, 1.0f - steer), vec_scale(desired, steer))), 32.0f);
+                }
+            }
+            // Authentic 3D volumetric GTA VI exhaust smoke trail behind RPG rocket (zero damage, silent, volumetric!)
+            if (p.life > 0.06f) {
+                p.smoke_cd -= dt;
+                if (p.smoke_cd <= 0.0f) {
+                    p.smoke_cd = 0.055f;
+                    vise::Vec3 noz = vec_sub(p.pos, vec_scale(vec_norm(p.vel), 0.70f));
+                    fire.add_owned_explosion(player_ped, noz, vise::game::ExplosionTag::DirSteam, 0.0f, false, false, 0.0f);
+                    if ((++p.bounces % 3) == 0) {
+                        fire.add_owned_explosion(player_ped, noz, vise::game::ExplosionTag::SmokeGrenade, 0.0f, false, false, 0.0f);
+                    }
+                }
             }
         }
 
@@ -2670,11 +2753,12 @@ static void step_projectiles(
         if (remove) {
             it = g_projectiles.erase(it);
         } else {
-            if (p.kind == ProjKind::FragGrenade) {
-                // Record 8-point curved 3D history for authentic long HL2 crimson grenade trail!
+            if (p.kind == ProjKind::FragGrenade || p.kind == ProjKind::RpgRocket) {
+                // Record 8-point curved 3D history for Frag red ribbon & smooth volumetric RPG smoke exhaust!
                 p.trail_cd -= dt;
+                const float cadence = (p.kind == ProjKind::RpgRocket) ? 0.026f : 0.032f;
                 if (p.trail_len == 0 || p.trail_cd <= 0.0f) {
-                    p.trail_cd = 0.032f;
+                    p.trail_cd = cadence;
                     if (p.trail_len < 8) {
                         p.trail[p.trail_len++] = p.pos;
                     } else {
@@ -2693,17 +2777,10 @@ static void step_projectiles(
                 // Authentic HL2 AR2 Combine Energy Ball: blinding warm white-gold glow!
                 draw_world_point_light(inv, p.pos, 255, 240, 185, 14.0f, 16.0f);
             } else if (p.kind == ProjKind::RpgRocket) {
-                // Realistic GTA VI 3D volumetric rocket smoke contrail (0 damage, 0 audio, 0 shake!)
-                p.smoke_cd -= dt;
-                if (p.smoke_cd <= 0.0f) {
-                    p.smoke_cd = 0.052f;
-                    vise::Vec3 smoke_pt = vec_sub(p.pos, vec_scale(vec_norm(p.vel), 0.95f));
-                    fire.add_owned_explosion(player_ped, smoke_pt, vise::game::ExplosionTag::Extinguisher,
-                                             0.0f, false, false, 0.0f);
-                }
                 draw_world_point_light(inv, p.pos, 255, 130, 25, 11.0f, 13.0f);
                 // Hard distance cap so lost RPG rockets NEVER fly forever or loop sound infinitely!
                 if (vec_len(vec_sub(p.pos, cam_pos)) > 135.0f) {
+                    push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_RPG_EXPLODE, 10);
                     it = g_projectiles.erase(it);
                     continue;
                 }
@@ -2811,8 +2888,8 @@ static LRESULT CALLBACK ConsoleWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 std::lock_guard<std::mutex> lk(g_con_mutex);
                 if (!now_open) g_con_close_grace_t = 0.40f;
                 if (now_open && g_con_lines.empty()) {
-                    con_log_locked("Half-Life 2 Source Engine Console (v2.8.0)");
-                    con_log_locked("Commands: sv_cheats 1, impulse 101, host_timescale, sv_gravity, sv_noclipspeed, noclip, god, buddha, clear, help");
+                    con_log_locked("Half-Life 2 Source Engine Console (v2.8.1)");
+                    con_log_locked("Commands: sv_cheats, sv_infinity_ammo, impulse 101, bind, host_timescale, sv_gravity, sv_noclipspeed, noclip, god, buddha, clear, help");
                 }
             }
             return 0;
@@ -2876,8 +2953,9 @@ static LRESULT CALLBACK ConsoleWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 }
             } else if (wp == VK_TAB) {
                 static constexpr const char* kDict[] = {
-                    "sv_cheats 1", "impulse 101", "host_timescale ", "sv_gravity ",
-                    "sv_noclipspeed ", "sv_maxvelocity ", "noclip", "god", "buddha", "kill", "clear", "help"
+                    "sv_cheats 1", "sv_infinity_ammo 1", "impulse 101", "bind ", "unbind ", "unbindall",
+                    "host_timescale ", "sv_gravity ", "sv_noclipspeed ", "sv_maxvelocity ",
+                    "noclip", "god", "buddha", "kill", "clear", "help"
                 };
                 for (const char* cand : kDict) {
                     std::string s(cand);
@@ -2941,6 +3019,58 @@ static void uninstall_console_wndproc() {
     g_orig_wndproc = nullptr;
 }
 
+static std::string strip_outer_quotes(std::string s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') || (s.front() == '\'' && s.back() == '\''))) {
+        s = s.substr(1, s.size() - 2);
+    }
+    return s;
+}
+
+static bool parse_bind_key(const std::string& raw, int* out_vk, std::string* out_name) {
+    std::string k = strip_outer_quotes(raw);
+    for (char& ch : k) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    if (k.empty()) return false;
+    if (k.size() == 1) {
+        char c = k[0];
+        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+            *out_vk = static_cast<int>(c); *out_name = k; return true;
+        }
+        if (c == '-')  { *out_vk = VK_OEM_MINUS;  *out_name = "-";  return true; }
+        if (c == '=')  { *out_vk = VK_OEM_PLUS;   *out_name = "=";  return true; }
+        if (c == '[')  { *out_vk = VK_OEM_4;      *out_name = "[";  return true; }
+        if (c == ']')  { *out_vk = VK_OEM_6;      *out_name = "]";  return true; }
+        if (c == ';')  { *out_vk = VK_OEM_1;      *out_name = ";";  return true; }
+        if (c == '\'') { *out_vk = VK_OEM_7;      *out_name = "'";  return true; }
+        if (c == ',')  { *out_vk = VK_OEM_COMMA;  *out_name = ",";  return true; }
+        if (c == '.')  { *out_vk = VK_OEM_PERIOD; *out_name = ".";  return true; }
+        if (c == '/')  { *out_vk = VK_OEM_2;      *out_name = "/";  return true; }
+        if (c == '\\') { *out_vk = VK_OEM_5;      *out_name = "\\"; return true; }
+    }
+    if (k.size() >= 2 && k[0] == 'F') {
+        int fn = std::atoi(k.c_str() + 1);
+        if (fn >= 1 && fn <= 12) { *out_vk = VK_F1 + (fn - 1); *out_name = "F" + std::to_string(fn); return true; }
+    }
+    if (k.rfind("KP_", 0) == 0 && k.size() == 4 && k[3] >= '0' && k[3] <= '9') {
+        *out_vk = VK_NUMPAD0 + (k[3] - '0'); *out_name = k; return true;
+    }
+    struct NamedVk { const char* name; int vk; };
+    static constexpr NamedVk kNamed[] = {
+        {"SPACE", VK_SPACE}, {"TAB", VK_TAB}, {"SHIFT", VK_SHIFT}, {"LSHIFT", VK_LSHIFT},
+        {"RSHIFT", VK_RSHIFT}, {"CTRL", VK_CONTROL}, {"LCTRL", VK_LCONTROL}, {"ALT", VK_MENU},
+        {"INS", VK_INSERT}, {"INSERT", VK_INSERT}, {"DEL", VK_DELETE}, {"DELETE", VK_DELETE},
+        {"HOME", VK_HOME}, {"END", VK_END}, {"PGUP", VK_PRIOR}, {"PGDN", VK_NEXT},
+        {"UP", VK_UP}, {"DOWN", VK_DOWN}, {"LEFT", VK_LEFT}, {"RIGHT", VK_RIGHT},
+        {"MINUS", VK_OEM_MINUS}, {"EQUALS", VK_OEM_PLUS}, {"CAPSLOCK", VK_CAPITAL},
+        {"MOUSE3", VK_MBUTTON}, {"MOUSE4", VK_XBUTTON1}, {"MOUSE5", VK_XBUTTON2}
+    };
+    for (const auto& nv : kNamed) {
+        if (k == nv.name) { *out_vk = nv.vk; *out_name = nv.name; return true; }
+    }
+    return false;
+}
+
 static void execute_console_command(
     const std::string& raw,
     vise::game::NativeInvoker inv,
@@ -2952,31 +3082,113 @@ static void execute_console_command(
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
     if (s.empty()) return;
 
-    std::string lower = s;
-    for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-
-    std::string cmd, arg;
-    auto sp = lower.find(' ');
+    std::string cmd, arg_orig;
+    auto sp = s.find(' ');
     if (sp == std::string::npos) {
-        cmd = lower;
+        cmd = s;
     } else {
-        cmd = lower.substr(0, sp);
-        arg = lower.substr(sp + 1);
-        while (!arg.empty() && std::isspace(static_cast<unsigned char>(arg.front()))) arg.erase(arg.begin());
+        cmd = s.substr(0, sp);
+        arg_orig = s.substr(sp + 1);
+        while (!arg_orig.empty() && std::isspace(static_cast<unsigned char>(arg_orig.front()))) arg_orig.erase(arg_orig.begin());
     }
+    for (char& ch : cmd) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    std::string arg = arg_orig;
+    for (char& ch : arg) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
 
-    char buf[128];
+    char buf[160];
     if (cmd == "clear") {
         std::lock_guard<std::mutex> lk(g_con_mutex);
         g_con_lines.clear();
     } else if (cmd == "help") {
         con_log("  sv_cheats <0|1>       - Enable/disable cheat commands (def. 0)");
+        con_log("  sv_infinity_ammo <0|1>- Infinite reserve ammo with normal reloads (def. 0)");
         con_log("  impulse 101           - Full health, all HL2 weapons & ammo (sv_cheats 1)");
+        con_log("  bind <key> <command>  - Bind key to command (quotes optional, e.g. bind I impulse 101)");
+        con_log("  unbind <key> / unbindall");
         con_log("  host_timescale <val>  - Slow-mo 0.05..1.0 / fast HL2 1.0..3.0 (def. 1.00)");
         con_log("  sv_gravity <val>      - HL2 gravity 0..10000 (def. 600)");
         con_log("  sv_noclipspeed <val>  - Noclip speed 0.5..100 (def. 5.0)");
         con_log("  sv_maxvelocity <val>  - Max speed cap in UPS (def. 4000)");
         con_log("  noclip / god / buddha / kill / clear");
+    } else if (cmd == "bind") {
+        if (arg_orig.empty()) {
+            if (g_key_binds.empty()) {
+                con_log("No keys bound. Example: bind I impulse 101");
+            } else {
+                for (const auto& b : g_key_binds) {
+                    std::snprintf(buf, sizeof(buf), "  \"%s\" = \"%s\"", b.key_name.c_str(), b.command.c_str());
+                    con_log(buf);
+                }
+            }
+            return;
+        }
+        // Parse first token (supports "I" or I) and remaining command string (supports "impulse 101" or impulse 101)
+        std::string key_tok, cmd_tok;
+        if (arg_orig.front() == '"' || arg_orig.front() == '\'') {
+            char q = arg_orig.front();
+            size_t endq = arg_orig.find(q, 1);
+            if (endq == std::string::npos) {
+                key_tok = arg_orig.substr(1);
+            } else {
+                key_tok = arg_orig.substr(1, endq - 1);
+                cmd_tok = arg_orig.substr(endq + 1);
+            }
+        } else {
+            size_t ksp = arg_orig.find(' ');
+            if (ksp == std::string::npos) {
+                key_tok = arg_orig;
+            } else {
+                key_tok = arg_orig.substr(0, ksp);
+                cmd_tok = arg_orig.substr(ksp + 1);
+            }
+        }
+        cmd_tok = strip_outer_quotes(cmd_tok);
+        int vk = 0;
+        std::string kname;
+        if (!parse_bind_key(key_tok, &vk, &kname)) {
+            con_log("bind: invalid key \"" + key_tok + "\"");
+            return;
+        }
+        if (cmd_tok.empty()) {
+            for (const auto& b : g_key_binds) {
+                if (b.vk == vk) {
+                    std::snprintf(buf, sizeof(buf), "\"%s\" = \"%s\"", b.key_name.c_str(), b.command.c_str());
+                    con_log(buf);
+                    return;
+                }
+            }
+            std::snprintf(buf, sizeof(buf), "\"%s\" is not bound", kname.c_str());
+            con_log(buf);
+            return;
+        }
+        for (auto& b : g_key_binds) {
+            if (b.vk == vk) {
+                b.command = cmd_tok;
+                b.key_name = kname;
+                std::snprintf(buf, sizeof(buf), "Bound \"%s\" = \"%s\"", kname.c_str(), cmd_tok.c_str());
+                con_log(buf);
+                return;
+            }
+        }
+        g_key_binds.push_back({vk, kname, cmd_tok, false});
+        std::snprintf(buf, sizeof(buf), "Bound \"%s\" = \"%s\"", kname.c_str(), cmd_tok.c_str());
+        con_log(buf);
+    } else if (cmd == "unbind") {
+        int vk = 0;
+        std::string kname;
+        if (!parse_bind_key(arg_orig, &vk, &kname)) {
+            con_log("unbind: specify a key, e.g. unbind I");
+            return;
+        }
+        size_t before = g_key_binds.size();
+        g_key_binds.erase(
+            std::remove_if(g_key_binds.begin(), g_key_binds.end(),
+                           [vk](const KeyBind& b) { return b.vk == vk; }),
+            g_key_binds.end());
+        con_log((g_key_binds.size() < before) ? ("Unbound \"" + kname + "\"") : ("\"" + kname + "\" was not bound"));
+    } else if (cmd == "unbindall") {
+        g_key_binds.clear();
+        con_log("All key binds cleared.");
     } else if (cmd == "sv_cheats") {
         if (arg.empty()) {
             std::snprintf(buf, sizeof(buf), "\"sv_cheats\" = \"%d\" ( def. \"0\" )", g_sv_cheats ? 1 : 0);
@@ -2984,6 +3196,30 @@ static void execute_console_command(
         } else {
             g_sv_cheats = (std::atoi(arg.c_str()) != 0);
             std::snprintf(buf, sizeof(buf), "\"sv_cheats\" = \"%d\" ( def. \"0\" )", g_sv_cheats ? 1 : 0);
+            con_log(buf);
+        }
+    } else if (cmd == "sv_infinity_ammo" || cmd == "sv_infinite_ammo") {
+        if (arg.empty()) {
+            std::snprintf(buf, sizeof(buf), "\"sv_infinity_ammo\" = \"%d\" ( def. \"0\" )", g_sv_infinity_ammo ? 1 : 0);
+            con_log(buf);
+        } else {
+            g_sv_infinity_ammo = (std::atoi(arg.c_str()) != 0);
+            if (g_sv_infinity_ammo) {
+                g_reserve_ammo[G6HL2_WEP_PISTOL]   = std::max(g_reserve_ammo[G6HL2_WEP_PISTOL], 150);
+                g_reserve_ammo[G6HL2_WEP_357]      = std::max(g_reserve_ammo[G6HL2_WEP_357], 12);
+                g_reserve_ammo[G6HL2_WEP_SMG1]     = std::max(g_reserve_ammo[G6HL2_WEP_SMG1], 225);
+                g_reserve_ammo[G6HL2_WEP_AR2]      = std::max(g_reserve_ammo[G6HL2_WEP_AR2], 60);
+                g_reserve_ammo[G6HL2_WEP_SHOTGUN]  = std::max(g_reserve_ammo[G6HL2_WEP_SHOTGUN], 30);
+                g_reserve_ammo[G6HL2_WEP_CROSSBOW] = std::max(g_reserve_ammo[G6HL2_WEP_CROSSBOW], 10);
+                g_clip_ammo[G6HL2_WEP_FRAG]        = std::max(g_clip_ammo[G6HL2_WEP_FRAG], 5);
+                g_clip_ammo[G6HL2_WEP_RPG]         = std::max(g_clip_ammo[G6HL2_WEP_RPG], 3);
+                g_alt_ammo[G6HL2_WEP_SMG1]         = std::max(g_alt_ammo[G6HL2_WEP_SMG1], 3);
+                g_alt_ammo[G6HL2_WEP_AR2]          = std::max(g_alt_ammo[G6HL2_WEP_AR2], 3);
+                g_empty_autoswitch_t = 0.0f;
+                int keep_hp = (g_last_synced_hp > 0) ? g_last_synced_hp : 100;
+                push_bridge_cmd(G6HL2_CMD_REFILL_WEP_AMMO, -1, keep_hp);
+            }
+            std::snprintf(buf, sizeof(buf), "\"sv_infinity_ammo\" = \"%d\" ( def. \"0\" )", g_sv_infinity_ammo ? 1 : 0);
             con_log(buf);
         }
     } else if (cmd == "impulse") {
@@ -3141,7 +3377,17 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
     }
     const bool con_open = g_console_open.load(std::memory_order_acquire);
 
-    // Execute any queued ~ console commands on the VISE game tick thread!
+    // Execute any queued ~ console commands (supports ';' chained commands!) on the VISE game tick thread!
+    auto run_console_chain = [&](const std::string& line) {
+        size_t pos = 0;
+        while (pos < line.size()) {
+            size_t sep = line.find(';', pos);
+            std::string part = (sep == std::string::npos) ? line.substr(pos) : line.substr(pos, sep - pos);
+            execute_console_command(part, inv, world, ped);
+            if (sep == std::string::npos) break;
+            pos = sep + 1;
+        }
+    };
     {
         std::vector<std::string> todo;
         {
@@ -3149,8 +3395,20 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
             todo.swap(g_con_pending_cmds);
         }
         for (const auto& c : todo) {
-            execute_console_command(c, inv, world, ped);
+            run_console_chain(c);
         }
+    }
+    // Execute user-defined console key binds (e.g. `bind I impulse 101`) while playing!
+    if (fg && !con_open && g_hl2_active) {
+        for (auto& b : g_key_binds) {
+            bool down = key_down(b.vk);
+            if (down && !b.prev_down) {
+                run_console_chain(b.command);
+            }
+            b.prev_down = down;
+        }
+    } else {
+        for (auto& b : g_key_binds) b.prev_down = false;
     }
 
     // Lock / unlock GTA VI player control cleanly when ~ console opens or closes!
@@ -3320,6 +3578,7 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
     if (g_impact_sfx_cd > 0.0f)      g_impact_sfx_cd      = std::max(0.0f, g_impact_sfx_cd - dt);
     if (g_gunshot_alert_cd > 0.0f)   g_gunshot_alert_cd   = std::max(0.0f, g_gunshot_alert_cd - dt);
     if (g_hp_damage_flash > 0.0f)    g_hp_damage_flash    = std::max(0.0f, g_hp_damage_flash - dt * 1.8f);
+    if (g_suppress_postfx_t > 0.0f)  g_suppress_postfx_t  = std::max(0.0f, g_suppress_postfx_t - dt);
     if (g_ammo_flash > 0.0f)         g_ammo_flash         = std::max(0.0f, g_ammo_flash - dt * 3.0f);
     if (g_ragdoll_recheck_cd > 0.0f) g_ragdoll_recheck_cd = std::max(0.0f, g_ragdoll_recheck_cd - dt);
     if (g_menu_open) {
@@ -3339,12 +3598,19 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
     if (g_reload_timer > 0.0f) {
         g_reload_timer = std::max(0.0f, g_reload_timer - dt);
         if (g_reload_timer <= 0.0f && g_reload_wep == g_current_weapon && g_reload_wep >= 0 && g_reload_wep < G6HL2_WEP_COUNT) {
-            int need = g_clip_max[g_reload_wep] - g_clip_ammo[g_reload_wep];
-            int take = std::min(need, g_reserve_ammo[g_reload_wep]);
-            if (take > 0) {
-                g_clip_ammo[g_reload_wep]    += take;
-                g_reserve_ammo[g_reload_wep] -= take;
+            if (g_sv_infinity_ammo) {
+                // Infinite reserve ammo: magazine refills completely while reserve stays untouched!
+                g_clip_ammo[g_reload_wep] = g_clip_max[g_reload_wep];
                 g_ammo_flash = 1.0f;
+                push_bridge_cmd(G6HL2_CMD_REFILL_WEP_AMMO, g_reload_wep, 0);
+            } else {
+                int need = g_clip_max[g_reload_wep] - g_clip_ammo[g_reload_wep];
+                int take = std::min(need, g_reserve_ammo[g_reload_wep]);
+                if (take > 0) {
+                    g_clip_ammo[g_reload_wep]    += take;
+                    g_reserve_ammo[g_reload_wep] -= take;
+                    g_ammo_flash = 1.0f;
+                }
             }
             g_reload_wep = -1;
         }
@@ -3355,7 +3621,7 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
             g_clip_ammo[g_current_weapon] <= 0 && g_reserve_ammo[g_current_weapon] <= 0) {
             // Sync-switch BOTH plugin & hl2.exe cleanly to Gravity Gun so HL2 NEVER desyncs to .357 Revolver!
             g_pending_weapon = G6HL2_WEP_PHYSCANNON;
-            confirm_pending_weapon(inv, ped.handle(), cam);
+            confirm_pending_weapon(inv, ped.handle(), cam, 1);
         }
     }
     g_recoil_kick     = std::max(0.0f, g_recoil_kick - dt * 6.0f);
@@ -3452,9 +3718,10 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
         ped.freeze_entity_position(false);
         player.set_invincible(shield_on);
         ped.set_invincible(shield_on);
-        // Full explosion/bullet/fire/collision proofs when god mode or blast shield is active!
+        // Bit 0 (0x01) = bulletProof (no HP damage from cop gunfire while cops still see & chase you!);
+        // 0xFF = full proofs during godmode / blast shield / fall shield / alt-tab grace!
         (void)inv.invoke_void(vise::natives::ENTITY::SET_ENTITY_PROOFS,
-                              ped.handle(), shield_on ? 0xFFFFFFFFu : 0u, shield_on);
+                              ped.handle(), shield_on ? 0xFFu : 0x01u, true);
         // Keep ped.set_visible(true) + alpha=0 so GTA VI police AI vision cones ACTUALLY SEE the player point-blank
         // (ENTITY::SET_ENTITY_VISIBLE(false) makes cops blind to you even at 1m!), while body remains 100% invisible!
         ped.set_visible(true);
@@ -3530,13 +3797,19 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
         int max_hp = std::max(100, ped.max_health());
         int gta_hp = std::clamp(static_cast<int>(std::round(static_cast<float>(cur_hp) * 100.0f / static_cast<float>(max_hp))), 1, 100);
         if (gta_hp != g_last_synced_hp) {
-            if (g_last_synced_hp > 0 && gta_hp < g_last_synced_hp && g_pain_sfx_cd <= 0.0f) {
-                push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_PAIN, 0);
-                g_pain_sfx_cd = 0.55f;
+            if (g_last_synced_hp > 0 && gta_hp < g_last_synced_hp) {
+                g_suppress_postfx_t = 0.75f;
+                vise::game::Graphics(inv).animpostfx_stop_all();
+                if (g_pain_sfx_cd <= 0.0f) {
+                    push_bridge_cmd(G6HL2_CMD_PLAY_HL2_SFX, G6HL2_SFX_PAIN, 0);
+                    g_pain_sfx_cd = 0.55f;
+                }
             }
             g_last_synced_hp = gta_hp;
             push_bridge_cmd(G6HL2_CMD_SYNC_HEALTH, gta_hp, 0);
         }
+        // Continuously suppress ALL GTA VI vanilla red damage / car-explosion / low-HP PostFX screens in HL2 mode!
+        vise::game::Graphics(inv).animpostfx_stop_all();
 
         // Sample GTA VI World Lighting (Clock time-of-day + Interior/Roof shade) every 20 ticks for low CPU overhead
         if ((g_light_probe_tick++ % 20) == 0) {
@@ -3858,7 +4131,9 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
             ped.set_entity_collision(true, true);
             ped.set_has_gravity(false);
             ped.set_coords({new_pos.x, new_pos.y, new_pos.z}, false, false, false, 0.0f);
-            ped.set_velocity(world_vel);
+            // Zero RAGE ped rigid-body velocity while our SourceMovement drives set_coords -> eliminates Jason's
+            // cloth/wind/footstep rustling during Bhop & ABH while keeping 100% authentic HL2 footstep audio!
+            ped.set_velocity({0.0f, 0.0f, 0.0f});
             ped.set_heading_rad(cam_rot.z);
 
             // Proactive two-stage collision prefetch ahead of player at high speeds
@@ -4062,6 +4337,8 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
                             ped.set_invincible(false);
                             player.set_invincible(false);
                             ped.set_health(new_hp, {}, false, false);
+                            vise::game::Graphics(inv).animpostfx_stop_all();
+                            g_suppress_postfx_t = 0.75f;
                             int hud_hp = std::clamp(static_cast<int>(std::round(static_cast<float>(new_hp) * 100.0f / static_cast<float>(mhp))), 1, 100);
                             g_last_synced_hp = hud_hp;
                             push_bridge_cmd(G6HL2_CMD_SYNC_HEALTH, hud_hp, 0);
@@ -4392,7 +4669,7 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
             if (impacted) {
                 if (it->is_veh && ped_valid) {
                     // Balanced crash destruction on impact: dents, shattered glass, and detached hood/door + flat tyre on hard slams!
-                    if (spd > 6.5f) {
+                    if (spd > 4.5f) {
                         vise::Vec3 lead_pt = vec_add(se.coords(), vec_scale(vec_norm(sv), 1.05f));
                         apply_gravgun_vehicle_hit_damage(inv, ped.handle(), it->handle, lead_pt, spd, true);
                     } else {
@@ -4576,6 +4853,7 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
     hs.dissolve_count = 0;
     hs.pinned_bolt_count = 0;
     hs.frag_trail_count = 0;
+    hs.rpg_smoke_count = 0;
     if (can_control) {
         // Re-read post-movement camera coords & forward vector for crisp, zero-lag projection & occlusion!
         vise::Vec3 cp = cam.coords();
@@ -4619,6 +4897,20 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
                     }
                 }
                 if (ft.pts >= 2) hs.frag_trail_count++;
+            } else if (p.kind == ProjKind::RpgRocket && p.on_screen && p.trail_len >= 2 && hs.rpg_smoke_count < 4) {
+                auto& rs = hs.rpg_smokes[hs.rpg_smoke_count];
+                rs.pts = 0;
+                for (int ti = 0; ti < p.trail_len; ++ti) {
+                    if (vec_dot(vec_sub(p.trail[ti], cp), cf) <= 0.25f) continue;
+                    auto sp = hud.screen_position_from_world(p.trail[ti]);
+                    if (sp.has_value() && sp->x >= 0.0f && sp->x <= 1.0f && sp->y >= 0.0f && sp->y <= 1.0f) {
+                        rs.x[rs.pts]    = sp->x;
+                        rs.y[rs.pts]    = sp->y;
+                        rs.dist[rs.pts] = std::max(vec_len(vec_sub(p.trail[ti], cp)), 0.6f);
+                        rs.pts++;
+                    }
+                }
+                if (rs.pts >= 2) hs.rpg_smoke_count++;
             }
         }
         for (const auto& pp : g_pinned_peds) {
@@ -4747,6 +5039,7 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* draw) {
                                 1.0f, 0.48f, 0.32f, 0.72f * frac, (1.0f + 1.8f * frac) * sc);
             }
         }
+        // Volumetric RPG smoke is now emitted directly as real 3D GTA VI smoke particles in step_projectiles!
     }
 
     // 0b. Authentic HL2 AR2 Combine Ball Disintegration Sparks on dissolving NPCs!
@@ -4846,12 +5139,8 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* draw) {
     draw_hl2_text(draw, sx + sw - sw * 0.08f, sy + sh * 0.14f, vel_num, num_px,
                   VISE_TEXT_WEIGHT_REGULAR, goldR, goldG, goldB, 0.96f, VISE_TEXT_ALIGN_RIGHT);
 
-    // 4. HL2 Deep-Water Leech Swarm Easter Egg (wriggling dark HL2 leeches + clean non-overlapping bite tint!)
+    // 4. HL2 Deep-Water Leech Swarm Easter Egg (wriggling dark HL2 leeches, ZERO red screen damage tint!)
     if (hs.leech_swarm > 0.02f && draw->draw_line) {
-        if (hs.leech_bite_flash > 0.02f) {
-            // Single smooth full-screen crimson pulse (zero overlapping corner rectangles!)
-            draw->draw_rect(draw->ctx, 0.0f, 0.0f, W, H, 0.55f, 0.04f, 0.03f, hs.leech_bite_flash * 0.14f, 0.0f);
-        }
         int num_leeches = 4 + static_cast<int>(hs.leech_swarm * 12.0f);
         for (int li = 0; li < num_leeches; ++li) {
             float seed = static_cast<float>(li) * 2.17f + 0.5f;
@@ -4967,7 +5256,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         return st;
     if (g_host)
         return VISE_ERR_ALREADY_REGISTERED;
-    if (const auto st = vise::fill_info(info, "GTA6-HL2-Mashup", "2.8.0", "qb9c");
+    if (const auto st = vise::fill_info(info, "GTA6-HL2-Mashup", "2.9.0", "qb9c");
         st != VISE_OK)
         return st;
 
@@ -4983,7 +5272,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         (void)host->register_hud(host->ctx, on_hud, nullptr, &g_hud_handle);
     }
 
-    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v2.8.0 initialized");
+    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v2.9.0 initialized");
     return VISE_OK;
 }
 
@@ -5023,6 +5312,6 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
         CloseHandle(g_shm_handle);
         g_shm_handle = nullptr;
     }
-    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v2.8.0 shutdown cleanly");
+    g_host.log(VISE_LOG_INFO, "GTA6-HL2-Mashup v2.9.0 shutdown cleanly");
     g_host = vise::Host(nullptr);
 }

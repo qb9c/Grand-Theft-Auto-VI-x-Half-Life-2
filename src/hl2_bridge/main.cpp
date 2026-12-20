@@ -174,8 +174,8 @@ Texture2D    g_tex  : register(t0);
 SamplerState g_samp : register(s0);
 
 float evalOpaqueAlpha(float3 c) {
-    // Exclude HL2 full-screen pure-red startup/damage overlays blended over #0000FF (zero green channel)
-    if (c.r > 0.06 && c.g < 0.025 && c.b > 0.15) return 0.0;
+    // Exclude HL2 red screen fades blended over #0000FF (high blue > 0.18), NEVER opaque red weapons like the Crowbar!
+    if (c.r > 0.04 && c.g < 0.08 && c.b > 0.18 && c.r > c.g * 2.2) return 0.0;
     float maxRG = max(c.r, c.g);
     float blueExcess = c.b - maxRG;
     // Crisp matte keeps weapons 100% solid with zero blue/green fringe
@@ -389,7 +389,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
     float maxRG = max(c0.r, c0.g);
 
     bool inCrosshair = (abs(uv.x - 0.5) < 0.055 && abs(uv.y - 0.5) < 0.065);
-    bool inTopMenu   = (menu_open > 0.5) && (uv.y < 0.26);
+    bool inTopMenu   = (menu_open > 0.5) && (uv.y < 0.44);
     bool inBottomHud = (uv.y > 0.83 && (uv.x < 0.30 || uv.x > 0.68));
     bool inHudRegion = (inCrosshair || inTopMenu || inBottomHud);
 
@@ -437,17 +437,19 @@ float4 PSMain(VSOut i) : SV_TARGET {
     float3 flashAdd = float3(muzzle_r, muzzle_g, muzzle_b) * (muzzle_str * 0.24);
     wCol = wCol * worldLight + wCol * flashAdd;
 
-    bool isWarmHud    = (c0.r > c0.g * 1.13) && (c0.r > 0.08);
+    // Inside crosshair, ONLY match authentic golden QuickInfo (never pure-red damage tint!); bottom HUD keeps red low-HP!
+    bool isWarmHud    = (c0.r > c0.g * 1.12) && (c0.g > 0.04) && (c0.r < c0.g * 2.15) && (c0.r > 0.08);
     bool isHudGlyph   = (inCrosshair && isWarmHud) || ((inTopMenu || inBottomHud) && (maxRG > 0.08) && (c0.r >= c0.g * 0.90));
     bool isCyanSprite = (is_super_grav > 0.5 && c0.g > c0.r * 1.10 && c0.g > 0.10);
 
     // Real HL2 muzzle flashes & Orange Gravity Gun prong arcs are warm orange/gold (R > G AND G > 0.055) or hot core!
-    // Exclude dead-center wall bullet impact sparks/smoke (at 0.5, 0.5) & pure-red full-screen damage tint!
+    // Exclude dead-center wall bullet impact sparks/smoke & pure-red HL2 damage flashes (rgRatio > 2.3)!
     bool  inWallCenter = (abs(uv.x - 0.5) < 0.036 && abs(uv.y - 0.5) < 0.036);
-    float rgRatio      = (c0.g > 0.002) ? (c0.r / c0.g) : 2.0;
+    float rgRatio      = (c0.g > 0.002) ? (c0.r / c0.g) : 5.0;
+    bool  isRedTint    = (c0.r > c0.g * 2.35) && (c0.g < 0.12);
     bool  isHotCore    = (min(c0.r, c0.g) > 0.62) && !inWallCenter;
-    bool  isWarmFlash  = !inWallCenter && ((c0.r > 0.20 && c0.g > 0.065 && rgRatio > 1.22) || isHotCore);
-    bool  isGravArc    = (is_gravgun > 0.5) && ((c0.r > 0.10 && c0.g > 0.045 && rgRatio > 1.10) || (min(c0.r, c0.g) > 0.54));
+    bool  isWarmFlash  = !inWallCenter && !isRedTint && ((c0.r > 0.20 && c0.g > 0.065 && rgRatio > 1.22) || isHotCore);
+    bool  isGravArc    = (is_gravgun > 0.5) && !isRedTint && ((c0.r > 0.10 && c0.g > 0.045 && rgRatio > 1.10) || (min(c0.r, c0.g) > 0.54));
     bool  isWarmSprite = (isWarmFlash || isGravArc);
 
     float3 pmWeapon = saturate(wCol) * opA;
@@ -537,6 +539,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
 )HLSL";
 
 std::atomic<bool> g_running{true};
+std::atomic<bool> g_force_stop_rpg_audio{false};
 g6hl2_control_shm_t* g_global_shm = nullptr;
 std::atomic<HWND> g_global_vodka_hwnd{nullptr};
 std::atomic<bool> g_vodka_is_fg{false};
@@ -594,6 +597,7 @@ struct BridgeState {
         std::chrono::steady_clock::time_point due;
         std::string commands;
         bool is_grav = false;
+        int  required_weapon = -1;
     };
     std::vector<ScheduledCmd> scheduled;
     std::mutex cmd_mutex;
@@ -664,14 +668,22 @@ static void heal_cmd_queue_if_stalled(BridgeState& st) {
     }
 }
 
-static void schedule_hl2_cmd(BridgeState& st, int delay_ms, const std::string& body, bool is_grav = false) {
+static void schedule_hl2_cmd(BridgeState& st, int delay_ms, const std::string& body, bool is_grav = false, int required_weapon = -1) {
     std::lock_guard<std::mutex> lk(st.cmd_mutex);
     st.scheduled.push_back({
         std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms),
         body,
-        is_grav
+        is_grav,
+        required_weapon
     });
 }
+
+static constexpr const char* kCleanupDroppedItemsCmd =
+    "ent_fire item_ammo_* Kill\n"
+    "ent_fire item_box_* Kill\n"
+    "ent_fire item_rpg_round Kill\n"
+    "ent_fire item_health* Kill\n"
+    "ent_fire item_battery Kill";
 
 static void cancel_scheduled_grav_cmds(BridgeState& st) {
     std::lock_guard<std::mutex> lk(st.cmd_mutex);
@@ -800,9 +812,22 @@ public:
 
     void stop() {
         if (playing_ && hwo_) {
+            // Mute FIRST so audio stops within <1ms, then break loop, reset, and wait cleanly for driver release
+            // (prevents WAVERR_STILLPLAYING handle leak that caused infinite looping RPG sound!)
+            waveOutSetVolume(hwo_, 0);
+            waveOutBreakLoop(hwo_);
             waveOutReset(hwo_);
-            waveOutUnprepareHeader(hwo_, &hdr_, sizeof(hdr_));
-            waveOutClose(hwo_);
+            for (int tries = 0; tries < 25; ++tries) {
+                MMRESULT r = waveOutUnprepareHeader(hwo_, &hdr_, sizeof(hdr_));
+                if (r != WAVERR_STILLPLAYING) break;
+                Sleep(2);
+            }
+            for (int tries = 0; tries < 25; ++tries) {
+                MMRESULT r = waveOutClose(hwo_);
+                if (r != WAVERR_STILLPLAYING) break;
+                waveOutReset(hwo_);
+                Sleep(2);
+            }
             hwo_ = nullptr;
             playing_ = false;
             last_v16_ = 0xFFFFFFFFu;
@@ -1072,8 +1097,12 @@ static bool launch_hl2(BridgeState& st) {
     Sleep(550);
     send_hl2_cfg_cmd(st,
         "sv_cheats 1\n"
-        "give item_suit\n"
         "impulse 101\n"
+        "ent_fire item_ammo_* Kill\n"
+        "ent_fire item_box_* Kill\n"
+        "ent_fire item_rpg_round Kill\n"
+        "ent_fire item_health* Kill\n"
+        "ent_fire item_battery Kill\n"
         "use weapon_physcannon\n"
         "setang 0 0 0\n"
         "echo G6HL2_READY\n"
@@ -1404,7 +1433,8 @@ static void process_host_commands(BridgeState& st) {
                 // Guarantee HEV suit + all 11 weapons ONCE on first select (never resets HP afterwards!)
                 if (!st.granted_weapons_once) {
                     st.granted_weapons_once = true;
-                    batch += "sv_cheats 1\ngive item_suit\nimpulse 101\nr_drawviewmodel 1\n";
+                    batch += "sv_cheats 1\nimpulse 101\nr_drawviewmodel 1\n";
+                    schedule_hl2_cmd(st, 60, kCleanupDroppedItemsCmd);
                 }
                 batch += std::string("-attack2\nent_fire prop_physics Kill\nr_drawviewmodel 1\nuse ") + kWeaponClasses[e.arg0] + "\n";
             }
@@ -1415,7 +1445,8 @@ static void process_host_commands(BridgeState& st) {
             break;
         }
         case G6HL2_CMD_IMPULSE_101:
-            batch += "sv_cheats 1\ngive item_suit\nimpulse 101\nent_fire player sethealth 100\nr_drawviewmodel 1\nplayvol items/ammo_pickup.wav 0.95\n";
+            batch += "sv_cheats 1\nimpulse 101\nent_fire player sethealth 100\nr_drawviewmodel 1\nplayvol items/ammo_pickup.wav 0.95\n";
+            schedule_hl2_cmd(st, 60, kCleanupDroppedItemsCmd);
             if (e.arg0 >= 0 && e.arg0 < G6HL2_WEP_COUNT) {
                 st.current_weapon = e.arg0;
                 batch += std::string("use ") + kWeaponClasses[e.arg0] + "\n";
@@ -1433,6 +1464,7 @@ static void process_host_commands(BridgeState& st) {
                     schedule_hl2_cmd(st, 1300, "ent_fire npc_grenade_frag Kill");
                 } else if (st.current_weapon == G6HL2_WEP_RPG) {
                     schedule_hl2_cmd(st, 95, "ent_fire rpg_missile Kill");
+                    schedule_hl2_cmd(st, 160, "use weapon_rpg", false, G6HL2_WEP_RPG);
                 } else if (st.current_weapon == G6HL2_WEP_CROSSBOW) {
                     schedule_hl2_cmd(st, 95, "ent_fire crossbow_bolt Kill");
                 }
@@ -1465,11 +1497,13 @@ static void process_host_commands(BridgeState& st) {
         case G6HL2_CMD_GRAVGUN_HOLD:
             cancel_scheduled_grav_cmds(st);
             if (e.arg0) {
-                // Keep +attack2 continuously held for the entire hold duration so BOTH Orange & Blue Gravity Gun
-                // snap claws WIDE OPEN with original HL2 prong arcs 100% reliably (even right after punt or weapon switch!)
-                batch += "-attack2\nsetang 0 0 0\nent_fire prop_physics Kill\n";
-                schedule_hl2_cmd(st, 35, "ent_fire g6_hold_tmpl ForceSpawn", true);
-                schedule_hl2_cmd(st, 80, "ent_fire prop_physics EnableMotion\n+attack2", true);
+                // Proven timing (verified visually in live hl2.exe): generous inter-command gaps so g6_poll executes
+                // ForceSpawn -> EnableMotion -> +attack2 -> -attack2 on distinct ticks even under heavy GTA VI load!
+                batch += "-attack\n-attack2\nsetang 0 0 0\nent_fire prop_physics Kill\n";
+                schedule_hl2_cmd(st, 65,  "ent_fire g6_hold_tmpl ForceSpawn", true);
+                schedule_hl2_cmd(st, 155, "ent_fire g6_hold_prop EnableMotion\nent_fire prop_physics EnableMotion", true);
+                schedule_hl2_cmd(st, 245, "+attack2", true);
+                schedule_hl2_cmd(st, 500, "-attack2", true);
                 if (e.arg1 == 2) {
                     batch += "playvol physics/metal/metal_box_strain1.wav 1.0\nplayvol weapons/physcannon/physcannon_tooheavy.wav 0.85\n";
                 } else if (e.arg1 == 1) {
@@ -1478,14 +1512,14 @@ static void process_host_commands(BridgeState& st) {
                     batch += "playvol weapons/physcannon/physcannon_pickup.wav 0.95\n";
                 }
             } else {
-                // Killing prop_physics while releasing -attack2 cleanly drops the invisible prop & closes claws immediately!
+                // Killing prop_physics drops the held prop & closes Orange Gravity Gun claws immediately!
                 batch += "-attack2\nent_fire prop_physics Kill\nplayvol weapons/physcannon/physcannon_drop.wav 0.95\n";
             }
             break;
         case G6HL2_CMD_GRAVGUN_PUNT:
             cancel_scheduled_grav_cmds(st);
-            batch += "-attack2\nent_fire prop_physics Kill\n+attack\nplayvol weapons/physcannon/superphys_launch1.wav 0.85\n";
-            schedule_hl2_cmd(st, 70, "-attack", true);
+            batch += "-attack2\n+attack\nplayvol weapons/physcannon/superphys_launch1.wav 0.85\n";
+            schedule_hl2_cmd(st, 65, "-attack\nent_fire prop_physics Kill", true);
             if (e.arg1 >= 1) {
                 batch += "playvol physics/metal/metal_sheet_impact_hard6.wav 0.80\n";
             }
@@ -1515,10 +1549,73 @@ static void process_host_commands(BridgeState& st) {
                 cancel_scheduled_grav_cmds(st);
                 st.current_weapon = e.arg0;
                 batch += std::string("-attack2\nent_fire prop_physics Kill\nr_drawviewmodel 1\nuse ") + kWeaponClasses[e.arg0] + "\ncancelselect\n";
+                if (e.arg1 == 1) {
+                    // Safety re-enforce after empty Frag/RPG auto-switch so HL2's delayed SwitchToNextBestWeapon (.357) NEVER wins!
+                    schedule_hl2_cmd(st, 280, std::string("use ") + kWeaponClasses[e.arg0] + "\ncancelselect", false, e.arg0);
+                }
             }
             break;
         case G6HL2_CMD_SET_VIEWMODEL_VIS:
             batch += (e.arg0 ? "r_drawviewmodel 1\n" : "r_drawviewmodel 0\n");
+            break;
+        case G6HL2_CMD_REFILL_WEP_AMMO:
+            if (e.arg0 < 0) {
+                // Bulk silent ammo refill (e.g. toggling sv_infinity_ammo 1): impulse 101 refills in-memory with ZERO dropped boxes!
+                int hp = std::clamp(e.arg1 > 0 ? e.arg1 : 100, 1, 100);
+                batch += "impulse 101\nent_fire player sethealth " + std::to_string(hp) + "\n";
+                if (st.current_weapon >= 0 && st.current_weapon < G6HL2_WEP_COUNT) {
+                    batch += std::string("use ") + kWeaponClasses[st.current_weapon] + "\n";
+                }
+                schedule_hl2_cmd(st, 60, kCleanupDroppedItemsCmd);
+            } else {
+                switch (e.arg0) {
+                case G6HL2_WEP_PISTOL:
+                    batch += "give item_ammo_pistol_large\n";
+                    schedule_hl2_cmd(st, 60, kCleanupDroppedItemsCmd);
+                    break;
+                case G6HL2_WEP_357:
+                    batch += "give item_ammo_357_large\n";
+                    schedule_hl2_cmd(st, 60, kCleanupDroppedItemsCmd);
+                    break;
+                case G6HL2_WEP_SMG1:
+                    if (e.arg1 == 1) {
+                        schedule_hl2_cmd(st, 160, "give item_ammo_smg1_grenade");
+                        schedule_hl2_cmd(st, 240, kCleanupDroppedItemsCmd);
+                    } else {
+                        batch += "give item_ammo_smg1_large\n";
+                        schedule_hl2_cmd(st, 60, kCleanupDroppedItemsCmd);
+                    }
+                    break;
+                case G6HL2_WEP_AR2:
+                    if (e.arg1 == 1) {
+                        schedule_hl2_cmd(st, 560, "give item_ammo_ar2_altfire");
+                        schedule_hl2_cmd(st, 640, kCleanupDroppedItemsCmd);
+                    } else {
+                        batch += "give item_ammo_ar2_large\n";
+                        schedule_hl2_cmd(st, 60, kCleanupDroppedItemsCmd);
+                    }
+                    break;
+                case G6HL2_WEP_SHOTGUN:
+                    batch += "give item_box_buckshot\n";
+                    schedule_hl2_cmd(st, 60, kCleanupDroppedItemsCmd);
+                    break;
+                case G6HL2_WEP_CROSSBOW:
+                    batch += "give item_ammo_crossbow\n";
+                    schedule_hl2_cmd(st, 60, kCleanupDroppedItemsCmd);
+                    break;
+                case G6HL2_WEP_FRAG:
+                    // HL2 weapon_frag deducts ammo ~480-600ms after +attack -> refill AFTER decrement so it absorbs cleanly (ZERO dropped grenade!)
+                    schedule_hl2_cmd(st, 720, "give weapon_frag");
+                    schedule_hl2_cmd(st, 780, "use weapon_frag", false, G6HL2_WEP_FRAG);
+                    schedule_hl2_cmd(st, 820, kCleanupDroppedItemsCmd);
+                    break;
+                case G6HL2_WEP_RPG:
+                    schedule_hl2_cmd(st, 220, "give item_rpg_round");
+                    schedule_hl2_cmd(st, 300, kCleanupDroppedItemsCmd);
+                    break;
+                default: break;
+                }
+            }
             break;
         case G6HL2_CMD_HL2_CANCEL_MENU:
             batch += "cancelselect\n";
@@ -1699,6 +1796,7 @@ static void process_host_commands(BridgeState& st) {
                 // Handled continuously with zero console latency via st.shm->rpg_rocket_vol in RpgAudioPlayer
                 break;
             case G6HL2_SFX_RPG_EXPLODE: {
+                g_force_stop_rpg_audio.store(true, std::memory_order_release);
                 static int re_var = 0;
                 int v = 3 + ((++re_var) % 3); // explode3..5
                 float dvol = (e.arg1 > 0) ? std::clamp(static_cast<float>(e.arg1) / 100.0f, 0.10f, 1.0f) : 1.0f;
@@ -1762,8 +1860,10 @@ static void process_host_commands(BridgeState& st) {
         auto it = st.scheduled.begin();
         while (it != st.scheduled.end()) {
             if (now >= it->due) {
-                batch += it->commands;
-                if (!batch.empty() && batch.back() != '\n') batch.push_back('\n');
+                if (it->required_weapon < 0 || st.current_weapon == it->required_weapon) {
+                    batch += it->commands;
+                    if (!batch.empty() && batch.back() != '\n') batch.push_back('\n');
+                }
                 it = st.scheduled.erase(it);
             } else {
                 ++it;
@@ -2008,6 +2108,9 @@ int wmain(int argc, wchar_t** argv) {
         bool got_cap = renderer.render_frame(cb);
 
         // Update live distance-attenuated HL2 RPG rocket & deep-water leech audio loops!
+        if (g_force_stop_rpg_audio.exchange(false, std::memory_order_acq_rel)) {
+            rpg_audio.stop();
+        }
         const bool audio_live = (show_overlay && host_age_ms < 500.0);
         rpg_audio.update(audio_live ? st.shm->rpg_rocket_vol : 0.0f);
         leech_bite_audio.update(audio_live ? st.shm->leech_bite_vol : 0.0f);
