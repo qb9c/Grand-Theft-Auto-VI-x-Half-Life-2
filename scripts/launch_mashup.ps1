@@ -45,7 +45,7 @@ Start-Process -FilePath $BridgeExe -ArgumentList @('--hl2-dir', $StageHL2) -Work
 Write-Host @"
 
 ====================================================================
-  GTA VI x HALF-LIFE 2 (v2.7.0) - CONTROLS
+  GTA VI x HALF-LIFE 2 (v2.8.0) - CONTROLS
 ====================================================================
   F3             : Toggle HL2 Mode
   F2             : Movement Mode (HL2 Orange Box / HL2 Classic / HL1 WON)

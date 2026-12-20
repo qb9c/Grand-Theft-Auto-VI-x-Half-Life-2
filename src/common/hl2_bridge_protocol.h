@@ -102,7 +102,8 @@ typedef enum g6hl2_sfx_id {
     G6HL2_SFX_AR2_BOUNCE    = 26, // energy_bounce1..2
     G6HL2_SFX_AR2_EXPLODE   = 27, // energy_sing_explosion2
     G6HL2_SFX_RPG_VOL       = 28, // arg1 = 1..10 live distance volume for RPG ambient_generic
-    G6HL2_SFX_AMMO_PICKUP   = 29  // items/ammo_pickup.wav (impulse 101)
+    G6HL2_SFX_AMMO_PICKUP   = 29, // items/ammo_pickup.wav (impulse 101)
+    G6HL2_SFX_WEP_EMPTY     = 30  // weapons/pistol/pistol_empty.wav (dryfire click)
 } g6hl2_sfx_id_t;
 
 typedef struct g6hl2_overlay_proj {

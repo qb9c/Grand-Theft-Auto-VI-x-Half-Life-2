@@ -222,47 +222,61 @@ float4 evalFragGrenade(float2 uv, float asp, float4 p4, float4 info) {
     float ca = cos(ang), sa = sin(ang);
     float2 p = float2(dRaw.x * ca - dRaw.y * sa, dRaw.x * sa + dRaw.y * ca);
 
-    // 1. Main cylindrical HL2 MK3A2 Combine frag body (3D cylindrical shading)
-    float bodyW = 0.44;
-    float bodyH = 0.74;
-    float2 qBody = abs(p) - float2(bodyW - 0.12, bodyH - 0.14);
-    float dBody = length(max(qBody, 0.0)) + min(max(qBody.x, qBody.y), 0.0) - 0.12;
-    float mBody = 1.0 - smoothstep(-0.04, 0.04, dBody);
+    // 1. Authentic Half-Life 2 MK3A2 Combine Frag Grenade silhouette:
+    //    Tapered top/bottom metallic shoulders + dark charcoal-olive ribbed canister + vivid red Combine stripe!
+    float taper = smoothstep(0.42, 0.78, abs(p.y));
+    float bodyW = lerp(0.45, 0.27, taper);
+    float bodyH = 0.76;
+    float2 qBody = abs(p) - float2(bodyW - 0.08, bodyH - 0.10);
+    float dBody = length(max(qBody, 0.0)) + min(max(qBody.x, qBody.y), 0.0) - 0.08;
+    float mBody = 1.0 - smoothstep(-0.035, 0.035, dBody);
 
-    // 2. Top fuse neck & metallic striker cap
-    float2 pCap = p - float2(0.0, -0.86);
-    float2 qCap = abs(pCap) - float2(0.20, 0.16);
-    float dCap = length(max(qCap, 0.0)) + min(max(qCap.x, qCap.y), 0.0) - 0.04;
-    float mCap = 1.0 - smoothstep(-0.04, 0.04, dCap);
+    // 2. Top angled Combine fuse assembly & striker cap
+    float2 pCap = p - float2(0.0, -0.87);
+    float2 qCap = abs(pCap) - float2(0.22, 0.15);
+    float dCap = length(max(qCap, 0.0)) + min(max(qCap.x, qCap.y), 0.0) - 0.035;
+    float mCap = 1.0 - smoothstep(-0.035, 0.035, dCap);
 
-    // 3. Curved metallic safety spoon/lever along side
-    float2 pLev = p - float2(0.47, -0.26);
-    float2 qLev = abs(pLev) - float2(0.065, 0.52);
+    // 3. Curved steel safety spoon/lever + circular pull-pin ring on left side!
+    float2 pLev = p - float2(0.48, -0.22);
+    float2 qLev = abs(pLev) - float2(0.06, 0.56);
     float dLev = length(max(qLev, 0.0)) + min(max(qLev.x, qLev.y), 0.0) - 0.025;
     float mLev = (1.0 - smoothstep(-0.035, 0.035, dLev)) * (1.0 - mBody);
 
+    float2 pRing = p - float2(-0.34, -0.78);
+    float dRing = abs(length(pRing) - 0.14) - 0.035;
+    float mRing = (1.0 - smoothstep(-0.03, 0.03, dRing)) * (1.0 - mBody) * (1.0 - mCap);
+
     float nx = clamp(p.x / max(bodyW, 0.01), -1.0, 1.0);
-    float nz = sqrt(max(0.02, 1.0 - nx * nx));
-    float ny = clamp(p.y / max(bodyH, 0.01), -1.0, 1.0) * 0.25;
+    float nz = sqrt(max(0.03, 1.0 - nx * nx));
+    float ny = clamp(p.y / max(bodyH, 0.01), -1.0, 1.0) * 0.30;
     float3 N = normalize(float3(nx, ny, nz));
-    float3 L = normalize(float3(-0.48, -0.55, 0.68));
-    float diff = saturate(dot(N, L)) * 0.78 + 0.26;
-    float spec = pow(saturate(dot(normalize(L + float3(0.0, 0.0, 1.0)), N)), 24.0) * 0.42;
+    float3 L = normalize(float3(-0.46, -0.58, 0.67));
+    float diff = saturate(dot(N, L)) * 0.78 + 0.24;
+    float spec = pow(saturate(dot(normalize(L + float3(0.0, 0.0, 1.0)), N)), 28.0) * 0.58;
+    float rim  = pow(1.0 - nz, 2.4) * 0.22;
 
-    // Combine olive-gunmetal canister with ribbed grip grooves & silver mid collar
-    float3 baseMetal = float3(0.22, 0.26, 0.24);
-    float ribBand = smoothstep(0.10, 0.05, abs(abs(p.y) - 0.30));
-    float midBand = smoothstep(0.09, 0.04, abs(p.y));
-    baseMetal = lerp(baseMetal, float3(0.11, 0.13, 0.13), ribBand * 0.75);
-    baseMetal = lerp(baseMetal, float3(0.46, 0.49, 0.48), midBand * 0.65);
-    float3 bodyCol = baseMetal * diff + float3(0.75, 0.80, 0.78) * spec;
+    // Iconic HL2 Combine MK3A2 color scheme: dark gunmetal-olive body, silver bevel collars, vivid crimson upper band!
+    float3 baseMetal = float3(0.16, 0.19, 0.19);
+    float collarTop  = smoothstep(0.11, 0.04, abs(p.y + 0.54));
+    float collarBot  = smoothstep(0.11, 0.04, abs(p.y - 0.54));
+    float redStripe  = smoothstep(0.11, 0.05, abs(p.y + 0.24));
+    float midGroove  = smoothstep(0.06, 0.02, abs(p.y - 0.05)) + smoothstep(0.06, 0.02, abs(p.y - 0.28));
+    baseMetal = lerp(baseMetal, float3(0.56, 0.60, 0.62), saturate(collarTop + collarBot) * 0.85);
+    baseMetal = lerp(baseMetal, float3(0.76, 0.12, 0.09), redStripe * 0.90);
+    baseMetal = lerp(baseMetal, float3(0.07, 0.08, 0.09), saturate(midGroove) * 0.78);
+    float3 bodyCol = baseMetal * diff + float3(0.84, 0.88, 0.90) * spec + float3(0.32, 0.36, 0.40) * rim;
 
-    float3 capCol = float3(0.50, 0.53, 0.55) * (diff * 0.95 + 0.12) + float3(0.85, 0.88, 0.90) * spec;
-    float3 levCol = float3(0.42, 0.45, 0.47) * (0.65 + 0.35 * nz);
+    float3 capCol  = float3(0.54, 0.57, 0.60) * (diff * 0.95 + 0.15) + float3(0.90, 0.92, 0.95) * spec;
+    float3 levCol  = float3(0.46, 0.50, 0.52) * (0.65 + 0.35 * nz) + float3(0.70, 0.74, 0.78) * spec * 0.6;
+    float3 ringCol = float3(0.72, 0.75, 0.78) * (0.75 + 0.25 * diff);
 
-    float solidA = saturate(max(max(mBody, mCap), mLev));
-    float3 solidCol = bodyCol * mBody + capCol * mCap * (1.0 - mBody) + levCol * mLev;
-    solidCol *= max(float3(ambient_r, ambient_g, ambient_b), float3(0.65, 0.65, 0.68));
+    float solidA = saturate(max(max(mBody, mCap), max(mLev, mRing)));
+    float3 solidCol = bodyCol * mBody
+                    + capCol  * mCap  * (1.0 - mBody)
+                    + levCol  * mLev
+                    + ringCol * mRing;
+    solidCol *= max(float3(ambient_r, ambient_g, ambient_b), float3(0.68, 0.68, 0.70));
 
     // Composite solid canister over trail
     res.rgb = lerp(res.rgb, solidCol, solidA);
@@ -1043,7 +1057,6 @@ static bool launch_hl2(BridgeState& st) {
         "sv_cheats 1\n"
         "buddha\n"
         "notarget\n"
-        "sv_infinite_ammo 1\n"
         "cl_autowepswitch 0\n"
         "hud_fastswitch 0\n"
         "cl_drawhud 1\n"
@@ -1403,6 +1416,10 @@ static void process_host_commands(BridgeState& st) {
         }
         case G6HL2_CMD_IMPULSE_101:
             batch += "sv_cheats 1\ngive item_suit\nimpulse 101\nent_fire player sethealth 100\nr_drawviewmodel 1\nplayvol items/ammo_pickup.wav 0.95\n";
+            if (e.arg0 >= 0 && e.arg0 < G6HL2_WEP_COUNT) {
+                st.current_weapon = e.arg0;
+                batch += std::string("use ") + kWeaponClasses[e.arg0] + "\n";
+            }
             break;
         case G6HL2_CMD_PRIMARY_FIRE:
             if (e.arg0) {
@@ -1413,7 +1430,7 @@ static void process_host_commands(BridgeState& st) {
                     schedule_hl2_cmd(st, 320,  "ent_fire npc_grenade_frag Kill");
                     schedule_hl2_cmd(st, 620,  "ent_fire npc_grenade_frag Kill");
                     schedule_hl2_cmd(st, 950,  "ent_fire npc_grenade_frag Kill");
-                    schedule_hl2_cmd(st, 1300, "ent_fire npc_grenade_frag Kill\nuse weapon_frag");
+                    schedule_hl2_cmd(st, 1300, "ent_fire npc_grenade_frag Kill");
                 } else if (st.current_weapon == G6HL2_WEP_RPG) {
                     schedule_hl2_cmd(st, 95, "ent_fire rpg_missile Kill");
                 } else if (st.current_weapon == G6HL2_WEP_CROSSBOW) {
@@ -1435,14 +1452,14 @@ static void process_host_commands(BridgeState& st) {
                     schedule_hl2_cmd(st, 320,  "ent_fire npc_grenade_frag Kill");
                     schedule_hl2_cmd(st, 620,  "ent_fire npc_grenade_frag Kill");
                     schedule_hl2_cmd(st, 950,  "ent_fire npc_grenade_frag Kill");
-                    schedule_hl2_cmd(st, 1300, "ent_fire npc_grenade_frag Kill\nuse weapon_frag");
+                    schedule_hl2_cmd(st, 1300, "ent_fire npc_grenade_frag Kill");
                 }
             } else {
                 batch += "-attack2\n";
             }
             break;
         case G6HL2_CMD_RELOAD:
-            batch += "+reload\n";
+            batch += "-attack\n+reload\n";
             schedule_hl2_cmd(st, 90, "-reload");
             break;
         case G6HL2_CMD_GRAVGUN_HOLD:
@@ -1692,6 +1709,9 @@ static void process_host_commands(BridgeState& st) {
             }
             case G6HL2_SFX_AMMO_PICKUP:
                 wav = "items/ammo_pickup.wav";
+                break;
+            case G6HL2_SFX_WEP_EMPTY:
+                wav = "weapons/pistol/pistol_empty.wav";
                 break;
             case G6HL2_SFX_EXPLODE: {
                 static int ex_var = 0;
