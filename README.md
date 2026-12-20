@@ -3,12 +3,14 @@
 # Grand Theft Auto VI x Half-Life 2
 
 [![Release](https://img.shields.io/badge/Release-v2.9.0-FFCC00?style=for-the-badge)](../../releases/latest)
-[![Gameplay](https://img.shields.io/badge/Gameplay%2018.12.26-YouTube-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/watch?v=wHIyXJqudLc)
+[![Gameplay 20.12.26](https://img.shields.io/badge/Gameplay%2020.12.26-YouTube-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/watch?v=SUX7UlBlsQw)
+[![Gameplay 18.12.26](https://img.shields.io/badge/Gameplay%2018.12.26-YouTube-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/watch?v=wHIyXJqudLc)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=for-the-badge)](LICENSE)
 [![Boosty](https://img.shields.io/badge/Boosty-qbqbc-F15F2C?style=for-the-badge&logo=boosty&logoColor=white)](https://boosty.to/qbqbc)
 
-[![Preview](media/preview.gif)](https://www.youtube.com/watch?v=wHIyXJqudLc)
+[![Preview](media/preview.gif)](https://www.youtube.com/watch?v=SUX7UlBlsQw)
 
+Gameplay (20.12.26): https://www.youtube.com/watch?v=SUX7UlBlsQw
 Gameplay (18.12.26): https://www.youtube.com/watch?v=wHIyXJqudLc
 
 [Download v2.9.0](../../releases/latest) | [Boosty](https://boosty.to/qbqbc)
